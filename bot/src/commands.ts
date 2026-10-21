@@ -39,8 +39,8 @@ export async function handleCommand(ctx: CommandContext): Promise<void> {
         '• */tables* - List available database tables',
         '• */sql* - Show SQL query for the last answer',
         '• */csv* - Export last query results as CSV',
-        '• */memory* - Show stored facts and preferences',
-        '• */forget* - Delete all stored facts and preferences',
+        '• */memory* - Show stored facts, preferences and history count',
+        '• */forget* - Delete all stored facts, preferences and history',
         '• */reset* - Clear conversation history',
         '• */refresh* [all] - Refresh schema enrichment',
       ].join('\n');
@@ -103,13 +103,24 @@ export async function handleCommand(ctx: CommandContext): Promise<void> {
       }
       try {
         const memCtx = { ownerId };
-        const facts = await memoryStore.listFacts(memCtx);
-        if (facts.length === 0) {
-          await gateway.sendText(chatId, 'I have no facts stored about you.');
+        const [facts, prefs, episodes] = await Promise.all([
+          memoryStore.listFacts(memCtx),
+          memoryStore.listPreferences(memCtx),
+          memoryStore.listEpisodes(memCtx),
+        ]);
+        if (facts.length === 0 && prefs.length === 0 && episodes.length === 0) {
+          await gateway.sendText(chatId, 'I have nothing stored about you.');
           return;
         }
-        const text = '*Stored Facts*\n' + facts.map(f => `• ${f.key}: ${JSON.stringify(f.value)}`).join('\n');
-        await gateway.sendText(chatId, text);
+        const parts: string[] = [];
+        if (facts.length > 0) {
+          parts.push('*Stored Facts*\n' + facts.map(f => `• ${f.key}: ${JSON.stringify(f.value)}`).join('\n'));
+        }
+        if (prefs.length > 0) {
+          parts.push('*Preferences*\n' + prefs.map(p => `• ${p.scope}: ${JSON.stringify(p.value)}`).join('\n'));
+        }
+        parts.push(`*History*\n• ${episodes.length} past question(s) saved`);
+        await gateway.sendText(chatId, parts.join('\n\n'));
       } catch (err: any) {
         await gateway.sendText(chatId, 'Failed to read memory.');
       }

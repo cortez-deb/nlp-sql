@@ -13,7 +13,11 @@ import { formatAnswer, friendlyError } from './format';
 import { handleCommand } from './commands';
 import { IntentClassifier } from './intent';
 import { MemoryStore } from './memory';
-import { MemoryService } from './memoryService';
+import { MemoryService, formatHistoryReply } from './memoryService';
+import { detectHistoryRequest, type HistoryRequest } from './history';
+
+/** Max time to wait for preference lookup before querying without it. */
+const USER_CONTEXT_TIMEOUT_MS = 1500;
 
 export interface RouterDependencies {
   config: BotConfig;
@@ -118,7 +122,10 @@ export class MessageRouter {
     // Ensure the identity is recorded in memory if enabled
     if (this.config.MEMORY_ENABLED) {
         await this.memoryStore.ensureIdentity(ownerId, msg.chatId).catch(err => {
-            this.logger?.warn({ err, ownerId, chatId: msg.chatId }, 'Failed to record identity mapping');
+            this.logger?.warn(
+              { error: err instanceof Error ? err.message : String(err), ownerId, chatId: maskSenderId(msg.chatId) },
+              'Failed to record identity mapping'
+            );
         });
     }
 
@@ -153,7 +160,7 @@ export class MessageRouter {
           state,
           client: this.client,
           gateway: this.gateway,
-          memoryStore: this.memoryStore,
+          memoryStore: this.config.MEMORY_ENABLED ? this.memoryStore : undefined,
           onExportLast: () =>
             this.handleExport({ kind: 'last' }, msg.chatId, ownerId, state),
         });
@@ -164,6 +171,16 @@ export class MessageRouter {
       if (exportIntent) {
         await this.handleExport(exportIntent, msg.chatId, ownerId, state);
         return;
+      }
+
+      // Conversation history ("what did we discuss in August?", "run that again").
+      // Deterministic, no LLM call; only active when memory is enabled.
+      if (this.config.MEMORY_ENABLED) {
+        const historyReq = detectHistoryRequest(text, new Date(this.getNow()));
+        if (historyReq) {
+          await this.handleHistory(historyReq, msg, ownerId, state);
+          return;
+        }
       }
 
       if (this.config.INTENT_ROUTING_ENABLED && this.intentClassifier) {
@@ -181,19 +198,21 @@ export class MessageRouter {
             // Fire-and-forget extraction
             if (this.config.MEMORY_ENABLED) {
                this.memoryService.extractAndStore({ ownerId }, text).catch(e => {
-                 this.logger?.warn({ err: e }, 'Fire-and-forget extraction failed');
+                 this.logger?.warn({ error: e instanceof Error ? e.name : 'Error' }, 'Fire-and-forget extraction failed');
                });
             }
             return;
             
           } else if (intent === 'memory_write') {
-            await this.gateway.sendText(msg.chatId, 'I have noted that down.');
-            
-            if (this.config.MEMORY_ENABLED) {
-               this.memoryService.extractAndStore({ ownerId }, text).catch(e => {
-                 this.logger?.warn({ err: e }, 'Fire-and-forget extraction failed');
-               });
+            if (!this.config.MEMORY_ENABLED) {
+              await this.gateway.sendText(msg.chatId, "Memory is turned off, so I can't remember that.");
+              return;
             }
+            await this.gateway.sendText(msg.chatId, 'I have noted that down.');
+
+            this.memoryService.extractAndStore({ ownerId }, text).catch(e => {
+              this.logger?.warn({ error: e instanceof Error ? e.name : 'Error' }, 'Fire-and-forget extraction failed');
+            });
             return;
             
           } else if (intent === 'memory_read') {
@@ -204,7 +223,7 @@ export class MessageRouter {
                  if (key === 'name') key = 'preferred_name';
                  if (key === 'focus') key = 'current_focus';
                  
-                 const val = await this.memoryStore.getFact({ ownerId }, key);
+                 const val = await this.memoryStore.getFact({ ownerId }, key).catch(() => undefined);
                  if (val) {
                      await this.gateway.sendText(msg.chatId, `Your ${key.replace('_', ' ')} is ${val}.`);
                      return;
@@ -291,6 +310,7 @@ export class MessageRouter {
 
     try {
       const currentDate = new Date(now).toLocaleDateString('en-CA');
+      const userContext = await this.loadUserContext(ownerId, text);
       const result = await this.client.query(text, {
         history: [...state.turns],
         summarize: true,
@@ -298,6 +318,7 @@ export class MessageRouter {
         maxRetries: 2,
         fewShotExamples: this.fewShotExamples,
         currentDate,
+        ...(userContext ? { userContext } : {}),
       });
 
       if (ackTimer) clearTimeout(ackTimer);
@@ -345,6 +366,16 @@ export class MessageRouter {
           sql: result.sql!,
         };
 
+        // Fire-and-forget episode write AFTER the reply is sent. Only the
+        // question, SQL and a generic topic are stored, never result rows.
+        if (this.config.MEMORY_ENABLED && this.memoryService.recordEpisode && result.sql) {
+          this.memoryService
+            .recordEpisode({ ownerId }, text, result.sql, new Date(now))
+            .catch((e) => {
+              this.logger?.warn({ error: e instanceof Error ? e.message : 'Error' }, 'Episode write failed');
+            });
+        }
+
         this.logger?.info(
           {
             msgId: msg.id,
@@ -361,6 +392,76 @@ export class MessageRouter {
       if (this.gateway.sendTyping) {
         this.gateway.sendTyping(msg.chatId, 'paused').catch(() => {});
       }
+    }
+  }
+
+  /**
+   * Loads query-relevant preferences. Bounded by a timeout and never throws,
+   * so a slow or failing memory DB cannot delay or break a query.
+   */
+  private async loadUserContext(ownerId: string, question: string): Promise<string> {
+    if (!this.config.MEMORY_ENABLED || !this.memoryService.buildQueryUserContext) return '';
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve(''), USER_CONTEXT_TIMEOUT_MS);
+      });
+      return await Promise.race([
+        this.memoryService.buildQueryUserContext({ ownerId }, question).catch(() => ''),
+        timeout,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Answers history questions from stored episodes only (never invented), or
+   * re-submits a found question through the normal database_question path so
+   * validation and execution still apply.
+   */
+  private async handleHistory(
+    req: HistoryRequest,
+    msg: InboundMessage,
+    ownerId: string,
+    state: ChatState
+  ): Promise<void> {
+    if (req.kind === 'rerun') {
+      let question: string | undefined;
+      const hasFilter = req.terms.length > 0 || req.range.from || req.range.to;
+      if (!hasFilter && state.lastQuery?.question) {
+        question = state.lastQuery.question;
+      } else {
+        try {
+          const found = await this.memoryStore.searchEpisodes(
+            { ownerId },
+            { terms: req.terms, from: req.range.from, to: req.range.to, limit: 1 }
+          );
+          question = found[0]?.question;
+        } catch (err) {
+          this.logger?.warn({ error: err instanceof Error ? err.message : 'Error' }, 'Episode search failed');
+          await this.gateway.sendText(msg.chatId, "I couldn't reach my history right now. Please ask the question again.");
+          return;
+        }
+      }
+      if (!question) {
+        await this.gateway.sendText(msg.chatId, "I couldn't find a matching past question to run again.");
+        return;
+      }
+      await this.gateway.sendText(msg.chatId, `Re-running: "${question.replace(/\s+/g, ' ').slice(0, 200)}"`);
+      await this.handleQuestion(question, msg, ownerId, state);
+      return;
+    }
+
+    try {
+      const episodes = await this.memoryStore.searchEpisodes(
+        { ownerId },
+        { terms: req.terms, from: req.range.from, to: req.range.to, limit: 5 }
+      );
+      await this.gateway.sendText(msg.chatId, formatHistoryReply(episodes, req.range.label, this.config.LOCALE));
+    } catch (err) {
+      this.logger?.warn({ error: err instanceof Error ? err.message : 'Error' }, 'Episode search failed');
+      await this.gateway.sendText(msg.chatId, "I couldn't reach my history right now.");
     }
   }
 

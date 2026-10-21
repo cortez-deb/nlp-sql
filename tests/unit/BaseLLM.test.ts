@@ -19,6 +19,10 @@ class TestLLM extends BaseLLM {
     throw new Error('Not implemented in TestLLM');
   }
 
+  async generateText(_prompt: string): Promise<string> {
+    throw new Error('Not implemented in TestLLM');
+  }
+
   public testBuildSchemaContext(tables: EnrichedTable[]): string {
     return this.buildSchemaContext(tables);
   }

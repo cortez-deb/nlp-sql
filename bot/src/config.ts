@@ -104,6 +104,8 @@ const rawConfigSchema = z
     INTENT_ROUTING_ENABLED: booleanFromString(true),
     MEMORY_ENABLED: booleanFromString(false),
     MEMORY_DATABASE_URL: z.string().optional(),
+    /** Days to keep conversation episodes. 0 disables the startup purge. */
+    MEMORY_RETENTION_DAYS: numberFromString(90),
   })
   .superRefine((data, ctx) => {
     if (data.MEMORY_ENABLED && !data.MEMORY_DATABASE_URL) {

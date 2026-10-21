@@ -204,6 +204,7 @@ export class NLSQLClient {
           history: options.history ?? [],
           previousAttempt,
           currentDate,
+          ...(options.userContext !== undefined ? { userContext: options.userContext } : {}),
         });
       } catch (err) {
         generationMs += Date.now() - genStart;

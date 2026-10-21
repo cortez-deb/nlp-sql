@@ -150,10 +150,20 @@ async function bootstrap() {
   const semaphore = new Semaphore(2);
 
   const llmProvider = {
-    generateText: async (prompt: string) => {
-      // Small wrapper around the core LLM for intent classification
-      const res = await (client as any).llm?.generate(prompt);
-      return res || '';
+    generateText: async (prompt: string): Promise<string> => {
+      // Wrapper around the core LLM for intent classification and memory extraction.
+      // Must never throw — callers (IntentClassifier, MemoryService) have their own
+      // error handling but a thrown error here would mask the real failure.
+      try {
+        const res = await (client as any).llm?.generateText(prompt);
+        return res || '';
+      } catch (err: any) {
+        logger.warn(
+          { error: err instanceof Error ? err.message : String(err) },
+          'llmProvider.generateText failed'
+        );
+        return '';
+      }
     }
   };
   const intentClassifier = new IntentClassifier(llmProvider);
@@ -175,6 +185,19 @@ async function bootstrap() {
       );
       process.exit(1);
     }
+
+    // Retention cleanup job (startup). Non-fatal.
+    memoryStore
+      .purgeExpiredEpisodes(config.MEMORY_RETENTION_DAYS)
+      .then((deleted) => {
+        logger.info({ deleted, retentionDays: config.MEMORY_RETENTION_DAYS }, 'Memory retention cleanup done');
+      })
+      .catch((err: unknown) => {
+        logger.warn(
+          { error: err instanceof Error ? err.message : String(err) },
+          'Memory retention cleanup failed'
+        );
+      });
   }
 
   const router = new MessageRouter({

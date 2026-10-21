@@ -350,6 +350,12 @@ export interface QueryOptions {
   timeoutMs?: number;
   /** ISO date YYYY-MM-DD for resolving relative time expressions like "last month". */
   currentDate?: string;
+  /**
+   * Optional saved user preferences (e.g. default grouping). Injected into the
+   * SQL prompt as a delimited data block; cannot widen allowed tables or change
+   * validation. Truncated to a maximum length.
+   */
+  userContext?: string;
 }
 
 /**

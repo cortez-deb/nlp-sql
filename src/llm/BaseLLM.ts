@@ -20,6 +20,8 @@ export interface GenerateSQLInput {
   history?: ConversationTurn[];
   previousAttempt?: { sql: string; error: string };
   currentDate?: string;
+  /** Optional saved user preferences. Never schema; cannot alter rules. */
+  userContext?: string;
 }
 
 export interface SummarizeInput {
@@ -43,6 +45,8 @@ export abstract class BaseLLM {
   abstract generateSQL(input: GenerateSQLInput): Promise<string>;
 
   abstract summarizeResult(input: SummarizeInput): Promise<string>;
+
+  abstract generateText(prompt: string): Promise<string>;
 
   protected buildSchemaContext(tables: EnrichedTable[]): string {
     return tables
