@@ -92,7 +92,8 @@ export function createMemoryService(store: MemoryStore, llm?: LLMProvider): Memo
     async extractAndStore(ctx: MemoryContext, message: string): Promise<void> {
       if (!llm) return;
       if (!message || message.trim().length === 0) return;
-
+      console.log("Starting Extraction")
+      console.log("extracted message", message)
       // Rule 4: Refuse to store anything that looks like a credential
       if (SECRET_REGEX.test(message)) {
         console.warn('Extraction rejected: message matched credential pattern');
@@ -123,6 +124,7 @@ Respond with ONLY a valid JSON object. Examples:
 
         const response = await llm.generateText(prompt);
         if (!response) return;
+        console.log(response)
 
         const jsonMatch = response.match(/\{[\s\S]*\}/);
         if (!jsonMatch) return;
@@ -131,10 +133,12 @@ Respond with ONLY a valid JSON object. Examples:
         const result = ExtractionSchema.parse(parsed);
 
         if (result.type === 'fact' && result.key && result.value !== undefined) {
+          console.log("Saving a fact", result.key, result.value)
           if (ALLOWED_FACT_KEYS.includes(result.key)) {
             await store.setFact(ctx, result.key, result.value, message);
           }
         } else if (result.type === 'preference' && result.value !== undefined) {
+          console.log("Saving a preference", result.scope, result.value, result.report_name)
           // Default missing/null scope to 'global'
           const rawScope = (result.scope ?? 'global').trim().toLowerCase();
           const scopeKey = rawScope.startsWith('report')
@@ -189,15 +193,15 @@ Respond with ONLY a valid JSON object. Examples:
 
     async buildMemoryContextText(ctx: MemoryContext): Promise<string> {
       let memoryText = '';
-      
+
       try {
         const facts = await store.listFacts(ctx);
         const prefGlobal = await store.getPreferences(ctx, 'global');
-        
+
         if (facts.length > 0) {
           memoryText += 'Facts about the user:\n';
           for (const f of facts) {
-             memoryText += `- ${f.key}: ${JSON.stringify(f.value)}\n`;
+            memoryText += `- ${f.key}: ${JSON.stringify(f.value)}\n`;
           }
         }
 
@@ -211,7 +215,7 @@ Respond with ONLY a valid JSON object. Examples:
 
       // Rule 8: Cap total injected memory text (e.g. 500 tokens). Let's use characters (~1500 chars) for safety.
       if (memoryText.length > 1500) {
-          memoryText = memoryText.substring(0, 1500) + '... (truncated)';
+        memoryText = memoryText.substring(0, 1500) + '... (truncated)';
       }
 
       return memoryText.trim();

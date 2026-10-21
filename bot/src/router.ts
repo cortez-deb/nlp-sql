@@ -118,15 +118,15 @@ export class MessageRouter {
 
     const ownerId = decision.ownerId;
     const state = this.stateStore.get(msg.chatId);
-    
+
     // Ensure the identity is recorded in memory if enabled
     if (this.config.MEMORY_ENABLED) {
-        await this.memoryStore.ensureIdentity(ownerId, msg.chatId).catch(err => {
-            this.logger?.warn(
-              { error: err instanceof Error ? err.message : String(err), ownerId, chatId: maskSenderId(msg.chatId) },
-              'Failed to record identity mapping'
-            );
-        });
+      await this.memoryStore.ensureIdentity(ownerId, msg.chatId).catch(err => {
+        this.logger?.warn(
+          { error: err instanceof Error ? err.message : String(err), ownerId, chatId: maskSenderId(msg.chatId) },
+          'Failed to record identity mapping'
+        );
+      });
     }
 
     // Per-chat sequential queuing
@@ -188,59 +188,65 @@ export class MessageRouter {
           const intent = await this.intentClassifier.classify(text);
           if (intent === 'chitchat') {
             const memoryCtx = await this.memoryService.buildMemoryContextText({ ownerId });
-            
+
             // Re-prompt chitchat to include memory
             const reply = await this.intentClassifier.generateChitchatReply(
               text + (memoryCtx ? `\n\nContext about me: ${memoryCtx}` : '')
             );
             await this.gateway.sendText(msg.chatId, reply);
-            
+
             // Fire-and-forget extraction
             if (this.config.MEMORY_ENABLED) {
-               this.memoryService.extractAndStore({ ownerId }, text).catch(e => {
-                 this.logger?.warn({ error: e instanceof Error ? e.name : 'Error' }, 'Fire-and-forget extraction failed');
-               });
+              this.memoryService.extractAndStore({ ownerId }, text).catch(e => {
+                this.logger?.warn({ error: e instanceof Error ? e.name : 'Error' }, 'Fire-and-forget extraction failed');
+              });
             }
             return;
-            
+
           } else if (intent === 'memory_write') {
             if (!this.config.MEMORY_ENABLED) {
               await this.gateway.sendText(msg.chatId, "Memory is turned off, so I can't remember that.");
               return;
             }
-            await this.gateway.sendText(msg.chatId, 'I have noted that down.');
+            await this.gateway.sendText(msg.chatId, 'Updating memory');
 
-            this.memoryService.extractAndStore({ ownerId }, text).catch(e => {
-              this.logger?.warn({ error: e instanceof Error ? e.name : 'Error' }, 'Fire-and-forget extraction failed');
+            this.memoryService.extractAndStore({ ownerId }, text).catch((e) => {
+              this.logger?.warn({
+                error: e instanceof Error ? e.name : 'Error'
+              }, 'Fire-and-forget extraction failed');
+
+              this.gateway.sendText(msg.chatId, `memory update failed,error: ${e.name}`);
+
             });
+            await this.gateway.sendText(msg.chatId, 'memory updated');
             return;
-            
-          } else if (intent === 'memory_read') {
-             // Rule 6: Direct key lookup first
-             const directMatch = text.match(/what(?:'s| is) my (name|language|role|focus)/i);
-             if (directMatch && this.config.MEMORY_ENABLED) {
-                 let key = directMatch[1].toLowerCase();
-                 if (key === 'name') key = 'preferred_name';
-                 if (key === 'focus') key = 'current_focus';
-                 
-                 const val = await this.memoryStore.getFact({ ownerId }, key).catch(() => undefined);
-                 if (val) {
-                     await this.gateway.sendText(msg.chatId, `Your ${key.replace('_', ' ')} is ${val}.`);
-                     return;
-                 }
-             }
 
-             // Fallback if not directly matched or not found
-             const memoryCtx = await this.memoryService.buildMemoryContextText({ ownerId });
-             if (memoryCtx) {
-                const reply = await this.intentClassifier.generateChitchatReply(
-                  `The user asked what you remember about them: "${text}". Here is what you know:\n${memoryCtx}`
-                );
-                await this.gateway.sendText(msg.chatId, reply);
-             } else {
-                await this.gateway.sendText(msg.chatId, 'I don\'t remember anything specific yet.');
-             }
-             return;
+          } else if (intent === 'memory_read') {
+            // Rule 6: Direct key lookup first
+            const directMatch = text.match(/what(?:'s| is) my (name|language|role|focus)/i);
+            if (directMatch && this.config.MEMORY_ENABLED) {
+              let key = directMatch[1].toLowerCase();
+              if (key === 'name') key = 'preferred_name';
+              if (key === 'focus') key = 'current_focus';
+
+              const val = await this.memoryStore.getFact({ ownerId }, key).catch(() => undefined);
+              if (val) {
+                await this.gateway.sendText(msg.chatId, `Your ${key.replace('_', ' ')} is ${val}.`);
+                return;
+              }
+            }
+
+            // Fallback if not directly matched or not found
+            const memoryCtx = await this.memoryService.buildMemoryContextText({ ownerId });
+            if (memoryCtx) {
+              const reply = await this.intentClassifier.generateChitchatReply(
+                `The user asked what you remember about them: "${text}". Here is what you know:\n${memoryCtx}`
+              );
+              await this.gateway.sendText(msg.chatId, reply);
+            } else {
+              await this.gateway.sendText(msg.chatId, 'I don\'t remember anything specific yet.');
+            }
+            return;
           }
         } catch (err: any) {
           this.logger?.warn(
@@ -295,7 +301,7 @@ export class MessageRouter {
     this.rateLimiter.record(msg.chatId, now);
 
     if (this.gateway.sendTyping) {
-      this.gateway.sendTyping(msg.chatId, 'typing').catch(() => {});
+      this.gateway.sendTyping(msg.chatId, 'typing').catch(() => { });
     }
 
     let ackTimer: NodeJS.Timeout | null = null;
@@ -390,7 +396,7 @@ export class MessageRouter {
     } finally {
       if (ackTimer) clearTimeout(ackTimer);
       if (this.gateway.sendTyping) {
-        this.gateway.sendTyping(msg.chatId, 'paused').catch(() => {});
+        this.gateway.sendTyping(msg.chatId, 'paused').catch(() => { });
       }
     }
   }

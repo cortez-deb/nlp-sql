@@ -61,24 +61,24 @@ export function buildOrTsQuery(terms: string[] | undefined): string | null {
 export interface MemoryStore {
   initialise(): Promise<void>;
   close(): Promise<void>;
-  
+
   getFact(ctx: MemoryContext, key: string): Promise<any>;
   setFact(ctx: MemoryContext, key: string, value: any, source?: string): Promise<void>;
   listFacts(ctx: MemoryContext): Promise<Fact[]>;
   deleteFact(ctx: MemoryContext, key: string): Promise<void>;
-  
+
   getPreferences(ctx: MemoryContext, scope: string): Promise<any>;
   setPreferences(ctx: MemoryContext, scope: string, partialValue: any): Promise<void>;
   listPreferences(ctx: MemoryContext): Promise<Preference[]>;
-  
+
   appendEpisode(ctx: MemoryContext, ts: Date, question: string, sqlText: string, topicSummary: string): Promise<void>;
   listEpisodes(ctx: MemoryContext): Promise<Episode[]>;
   searchEpisodes(ctx: MemoryContext, search: EpisodeSearch): Promise<Episode[]>;
   /** Deletes episodes older than `retentionDays` for every known owner. Returns rows deleted. */
   purgeExpiredEpisodes(retentionDays: number, now?: Date): Promise<number>;
-  
+
   deleteAllForOwner(ctx: MemoryContext): Promise<void>;
-  
+
   resolveOwner(chatId: string): Promise<string | null>;
   ensureIdentity(ownerId: string, chatId: string): Promise<void>;
 }
@@ -100,21 +100,21 @@ export class PostgresMemoryStore implements MemoryStore {
 
   async initialise(): Promise<void> {
     if (this.isInitialised) return;
-    
+
     // We do NOT use RLS for migrations, we use a normal client
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      
+
       await client.query(`
         CREATE TABLE IF NOT EXISTS bot_memory_schema_version (
           version INTEGER PRIMARY KEY
         );
       `);
-      
+
       const { rows } = await client.query('SELECT MAX(version) as v FROM bot_memory_schema_version');
       let currentVersion = rows[0]?.v || 0;
-      
+
       if (currentVersion < 1) {
         await client.query(`
           CREATE TABLE bot_memory_identities (
@@ -175,7 +175,7 @@ export class PostgresMemoryStore implements MemoryStore {
             $$;
           `);
         }
-        
+
         await client.query('INSERT INTO bot_memory_schema_version (version) VALUES (1)');
         currentVersion = 1;
       }
@@ -197,7 +197,7 @@ export class PostgresMemoryStore implements MemoryStore {
         await client.query('INSERT INTO bot_memory_schema_version (version) VALUES (2)');
         currentVersion = 2;
       }
-      
+
       await client.query('COMMIT');
       this.isInitialised = true;
     } catch (e) {
@@ -222,9 +222,9 @@ export class PostgresMemoryStore implements MemoryStore {
       await client.query('BEGIN');
       // Set the session variable for RLS, local to this transaction
       await client.query('SELECT set_config($1, $2, true)', ['app.owner_id', ctx.ownerId]);
-      
+
       const result = await fn(client);
-      
+
       await client.query('COMMIT');
       return result;
     } catch (e) {
@@ -244,8 +244,10 @@ export class PostgresMemoryStore implements MemoryStore {
   }
 
   async setFact(ctx: MemoryContext, key: string, value: any, source?: string): Promise<void> {
-    await this.withOwner(ctx, async (client) => {
-      await client.query(`
+    console.log("Saving a fact", key, value)
+    try {
+      await this.withOwner(ctx, async (client) => {
+        await client.query(`
         INSERT INTO bot_memory_facts (owner_id, key, value_jsonb, source, updated_at) 
         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
         ON CONFLICT (owner_id, key) DO UPDATE SET 
@@ -253,7 +255,12 @@ export class PostgresMemoryStore implements MemoryStore {
           source = EXCLUDED.source,
           updated_at = CURRENT_TIMESTAMP
       `, [ctx.ownerId, key, JSON.stringify(value), source || null]);
-    });
+        console.log(`owner id `, ctx.ownerId, `key `, key, `value `, JSON.stringify(value), `source `, source)
+      });
+    }
+    catch (e) {
+      console.log(e)
+    }
   }
 
   async listFacts(ctx: MemoryContext): Promise<Fact[]> {
@@ -393,30 +400,30 @@ export class PostgresMemoryStore implements MemoryStore {
 }
 
 export class NoopMemoryStore implements MemoryStore {
-  async initialise(): Promise<void> {}
-  async close(): Promise<void> {}
-  
+  async initialise(): Promise<void> { }
+  async close(): Promise<void> { }
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async getFact(ctx: MemoryContext, key: string): Promise<any> { return undefined; }
-  
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async setFact(ctx: MemoryContext, key: string, value: any, source?: string): Promise<void> {}
-  
+  async setFact(ctx: MemoryContext, key: string, value: any, source?: string): Promise<void> { }
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async listFacts(ctx: MemoryContext): Promise<Fact[]> { return []; }
-  
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async deleteFact(ctx: MemoryContext, key: string): Promise<void> {}
-  
+  async deleteFact(ctx: MemoryContext, key: string): Promise<void> { }
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async getPreferences(ctx: MemoryContext, scope: string): Promise<any> { return {}; }
-  
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async setPreferences(ctx: MemoryContext, scope: string, partialValue: any): Promise<void> {}
-  
+  async setPreferences(ctx: MemoryContext, scope: string, partialValue: any): Promise<void> { }
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async appendEpisode(ctx: MemoryContext, ts: Date, question: string, sqlText: string, topicSummary: string): Promise<void> {}
-  
+  async appendEpisode(ctx: MemoryContext, ts: Date, question: string, sqlText: string, topicSummary: string): Promise<void> { }
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async listEpisodes(ctx: MemoryContext): Promise<Episode[]> { return []; }
 
@@ -428,13 +435,13 @@ export class NoopMemoryStore implements MemoryStore {
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async purgeExpiredEpisodes(retentionDays: number, now?: Date): Promise<number> { return 0; }
-  
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async deleteAllForOwner(ctx: MemoryContext): Promise<void> {}
-  
+  async deleteAllForOwner(ctx: MemoryContext): Promise<void> { }
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async resolveOwner(chatId: string): Promise<string | null> { return null; }
-  
+
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async ensureIdentity(ownerId: string, chatId: string): Promise<void> {}
+  async ensureIdentity(ownerId: string, chatId: string): Promise<void> { }
 }
