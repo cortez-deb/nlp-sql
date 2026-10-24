@@ -23,6 +23,7 @@ import type {
   QueryOptions,
   EnrichmentOptions,
   EnrichedTable,
+  TableRetriever,
 } from '../types';
 
 import type { EnrichmentSummary, EnrichmentProgress } from './SchemaEnricher';
@@ -37,6 +38,22 @@ export interface NLSQLClientConfig {
   schema?: { excludeTables?: string[]; excludeColumns?: string[] };
   /** Defaults used by openRowStream() (CSV export). */
   export?: { timeoutMs?: number };
+  /**
+   * Phase 6: optional hybrid retriever (BM25 + vector).
+   * When set and the enriched table count exceeds `retrieval.minTables`,
+   * this is called instead of the built-in lexical ranker.
+   * Any failure falls back to the lexical ranker transparently.
+   */
+  retriever?: TableRetriever;
+  /** Phase 6: tuning for the retrieval step. */
+  retrieval?: {
+    /**
+     * Minimum number of enriched tables that triggers retrieval.
+     * Below this threshold all tables are included (same as today).
+     * Default: 12.
+     */
+    minTables?: number;
+  };
 }
 
 const RETRYABLE_CODES = new Set([
@@ -143,6 +160,7 @@ export class NLSQLClient {
     const maxContextTables = options.maxContextTables ?? 5;
     const maxRetries = options.maxRetries ?? 2;
     const queryTimeoutMs = options.timeoutMs ?? this.config.security?.queryTimeoutMs ?? 10000;
+    const minTables = this.config.retrieval?.minTables ?? 12;
 
     const currentDate =
       options.currentDate ?? new Date().toLocaleDateString('en-CA');
@@ -168,12 +186,72 @@ export class NLSQLClient {
       );
     }
 
+    const allTablesMap = new Map<string, EnrichedTable>(
+      allEnrichedTables.map((t) => [t.tableName.toLowerCase(), t])
+    );
+
+    // Mutable context state — may be widened on retryable errors.
     let contextTables: EnrichedTable[];
-    if (allEnrichedTables.length <= 12) {
+    let columnsByTable: Record<string, string[]> | undefined;
+    let retrievalMode: QueryResult['retrievalMode'];
+    let wasNarrowed = false; // true when context is a subset (enables widening)
+
+    if (allEnrichedTables.length <= minTables) {
+      // Below threshold: use all tables (byte-for-byte old behaviour).
       contextTables = allEnrichedTables;
+      retrievalMode = 'all';
+    } else if (this.config.retriever) {
+      // Hybrid retriever path.
+      try {
+        const history = (options.history ?? []).slice(-1); // last turn only
+        const rr = await this.config.retriever.retrieve({
+          question,
+          maxTables: maxContextTables,
+          history,
+        });
+
+        const resolved = rr.tables
+          .map((name) => allTablesMap.get(name.toLowerCase()))
+          .filter((t): t is EnrichedTable => t !== undefined);
+
+        if (resolved.length === 0) {
+          const wideMax = Math.min(maxContextTables * 2, 20);
+          contextTables = await this.enricher.findRelevantTables(question, wideMax);
+          columnsByTable = undefined;
+          retrievalMode = 'lexical';
+          wasNarrowed = contextTables.length < allEnrichedTables.length;
+        } else if (rr.confidence === 'low') {
+          // Low confidence: wider context, no column pruning.
+          const wideMax = Math.min(maxContextTables * 2, 20);
+          contextTables = resolved.slice(0, wideMax);
+          columnsByTable = undefined;
+          retrievalMode = 'retriever';
+          wasNarrowed = contextTables.length < allEnrichedTables.length;
+        } else {
+          contextTables = resolved;
+          columnsByTable = rr.columnsByTable;
+          retrievalMode = 'retriever';
+          wasNarrowed = true;
+        }
+      } catch {
+        // Retriever failed: fall back to lexical ranker.
+        contextTables = await this.enricher.findRelevantTables(question, maxContextTables);
+        columnsByTable = undefined;
+        retrievalMode = 'lexical';
+        wasNarrowed = contextTables.length < allEnrichedTables.length;
+      }
     } else {
+      // No retriever configured: built-in lexical ranker.
       contextTables = await this.enricher.findRelevantTables(question, maxContextTables);
+      retrievalMode = 'lexical';
+      wasNarrowed = contextTables.length < allEnrichedTables.length;
     }
+
+    // Apply column pruning when retriever provided column subsets.
+    if (columnsByTable) {
+      contextTables = NLSQLClient.pruneColumns(contextTables, columnsByTable);
+    }
+
     const retrievalMs = Date.now() - retrievalStart;
 
     const allowedTables = allEnrichedTables.map((t) => t.tableName);
@@ -188,6 +266,8 @@ export class NLSQLClient {
 
     let successfulRows: Record<string, unknown>[] | null = null;
     let isTruncated = false;
+    // Track widening so we can set retrievalMode = 'widened' on the result.
+    let didWiden = false;
 
     while (attempts <= maxRetries) {
       attempts++;
@@ -266,6 +346,18 @@ export class NLSQLClient {
           };
         }
         previousAttempt = { sql, error: validation.reason || 'Validation failed' };
+        if (wasNarrowed && !didWiden) {
+          const wideMax = Math.min(maxContextTables * 2, 20);
+          const wider = await this.enricher
+            .findRelevantTables(question, wideMax)
+            .catch(() => contextTables);
+          if (wider.length > contextTables.length) {
+            contextTables = wider;
+            columnsByTable = undefined;
+            retrievalMode = 'widened';
+            didWiden = true;
+          }
+        }
         continue;
       }
 
@@ -285,6 +377,19 @@ export class NLSQLClient {
         const errMsg = err instanceof Error ? err.message : String(err);
 
         if (isRetryableMySQLError(err)) {
+          // Retry widening: if context was narrowed, expand it for next attempt.
+          if (wasNarrowed && !didWiden) {
+            const wideMax = Math.min(maxContextTables * 2, 20);
+            const wider = await this.enricher
+              .findRelevantTables(question, wideMax)
+              .catch(() => contextTables);
+            if (wider.length > contextTables.length) {
+              contextTables = wider;
+              columnsByTable = undefined; // no column pruning on widened context
+              retrievalMode = 'widened';
+              didWiden = true;
+            }
+          }
           previousAttempt = { sql, error: errMsg };
           continue;
         } else {
@@ -297,6 +402,8 @@ export class NLSQLClient {
             attempts,
             truncated: false,
             rowCount: 0,
+            contextTables: contextTables.map((t) => t.tableName),
+            retrievalMode,
             timing: {
               retrievalMs,
               generationMs,
@@ -320,6 +427,8 @@ export class NLSQLClient {
         attempts,
         truncated: false,
         rowCount: 0,
+        contextTables: contextTables.map((t) => t.tableName),
+        retrievalMode,
         timing: {
           retrievalMs,
           generationMs,
@@ -376,6 +485,8 @@ export class NLSQLClient {
       rowCount: successfulRows.length,
       summary,
       columns,
+      contextTables: contextTables.map((t) => t.tableName),
+      retrievalMode,
       timing: {
         retrievalMs,
         generationMs,
@@ -385,6 +496,35 @@ export class NLSQLClient {
         totalMs: Date.now() - startTime,
       },
     };
+  }
+
+  /**
+   * Prune contextTables columns to the subset requested by the retriever.
+   * PK and FK columns are always kept regardless of the subset.
+   */
+  private static pruneColumns(
+    tables: EnrichedTable[],
+    columnsByTable: Record<string, string[]>
+  ): EnrichedTable[] {
+    return tables.map((table) => {
+      const subset = columnsByTable[table.tableName.toLowerCase()] ??
+        columnsByTable[table.tableName];
+      if (!subset) return table;
+
+      const keepSet = new Set(subset.map((c) => c.toLowerCase()));
+      // Always keep PK and FK columns.
+      for (const pk of table.primaryKey ?? []) {
+        keepSet.add(pk.toLowerCase());
+      }
+      for (const fk of table.foreignKeys ?? []) {
+        keepSet.add(fk.columnName.toLowerCase());
+      }
+
+      return {
+        ...table,
+        columns: table.columns.filter((c) => keepSet.has(c.name.toLowerCase())),
+      };
+    });
   }
 
   async getEnrichedSchema(): Promise<EnrichedTable[]> {

@@ -34,6 +34,7 @@ Retries on syntax/schema errors. All orchestration is in `src/core/NLSQLClient.t
 | Intent classification (database_question / memory_write / memory_read / chitchat) | `bot/src/intent.ts` |
 | Memory (Postgres store, extraction, preferences) | `bot/src/memory.ts`, `bot/src/memoryService.ts` |
 | "What did we discuss…" detection | `bot/src/history.ts` (regex only, no LLM) |
+| Catalog / hybrid table retrieval (BM25 + vector, sync, eval) | `bot/src/catalog/`, `bot/scripts/syncCatalog.ts`, `bot/eval/`; library hooks: `TableRetriever` in `src/types/index.ts`, `src/core/NLSQLClient.ts`, `extractReferencedTables` |
 | HTTP server, `/healthz`, webhook route | `bot/src/server.ts`, entry `bot/src/index.ts` |
 
 Bot router order in `processMessage`: slash commands → export intent → history request (memory on) → intent classifier → `handleQuestion`. Keep this order; classifier failure must fall back to `database_question`.

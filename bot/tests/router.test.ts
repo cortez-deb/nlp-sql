@@ -147,6 +147,16 @@ describe('MessageRouter', () => {
       TYPING_INDICATOR: true,
       INTENT_ROUTING_ENABLED: true,
       MEMORY_ENABLED: false,
+      MEMORY_RETENTION_DAYS: 90,
+      CATALOG_ENABLED: false,
+      EMBEDDING_MODEL: 'gemini-embedding-001',
+      EMBEDDING_DIM: 768,
+      RETRIEVAL_LEG_DEPTH: 30,
+      RETRIEVAL_RRF_K: 60,
+      RETRIEVAL_MIN_SIM: 0.5,
+      CATALOG_SYNC_INTERVAL_MINUTES: 0,
+      catalogDatabaseId: 'testdb',
+      catalogDatabaseUrl: undefined,
     };
 
     gateway = new FakeGateway();

@@ -11,9 +11,14 @@
     "test": "jest",
     "test:watch": "jest --watch",
     "lint": "tsc --noEmit",
-    "register-webhook": "tsx scripts/registerWebhook.ts"
+    "register-webhook": "tsx scripts/registerWebhook.ts",
+    "catalog:sync": "tsx scripts/syncCatalog.ts",
+    "catalog:rebuild": "tsx scripts/syncCatalog.ts --rebuild",
+    "catalog:eval": "tsx eval/run.ts",
+    "catalog:seed-golden": "tsx eval/seedGolden.ts"
   },
   "dependencies": {
+    "@langchain/google-genai": "2.3.2",
     "better-sqlite3": "^13.0.3",
     "fastify": "^5.0.0",
     "nlsql": "file:..",

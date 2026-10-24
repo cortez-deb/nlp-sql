@@ -15,6 +15,7 @@ import { IntentClassifier } from './intent';
 import { MemoryStore } from './memory';
 import { MemoryService, formatHistoryReply } from './memoryService';
 import { detectHistoryRequest, type HistoryRequest } from './history';
+import type { CatalogLog } from './catalog/queryLog';
 
 /** Max time to wait for preference lookup before querying without it. */
 const USER_CONTEXT_TIMEOUT_MS = 1500;
@@ -33,6 +34,7 @@ export interface RouterDependencies {
   intentClassifier?: IntentClassifier;
   memoryStore: MemoryStore;
   memoryService: MemoryService;
+  catalogLog?: CatalogLog;
   logger?: any;
   now?: () => number;
 }
@@ -57,6 +59,7 @@ export class MessageRouter {
   private intentClassifier?: IntentClassifier;
   private memoryStore: MemoryStore;
   private memoryService: MemoryService;
+  private catalogLog?: CatalogLog;
   private logger?: any;
   private getNow: () => number;
 
@@ -74,6 +77,7 @@ export class MessageRouter {
     this.intentClassifier = deps.intentClassifier;
     this.memoryStore = deps.memoryStore;
     this.memoryService = deps.memoryService;
+    this.catalogLog = deps.catalogLog;
     this.logger = deps.logger;
     this.getNow = deps.now ?? (() => Date.now());
   }
@@ -161,6 +165,7 @@ export class MessageRouter {
           client: this.client,
           gateway: this.gateway,
           memoryStore: this.config.MEMORY_ENABLED ? this.memoryStore : undefined,
+          catalogLog: this.catalogLog,
           onExportLast: () =>
             this.handleExport({ kind: 'last' }, msg.chatId, ownerId, state),
         });
@@ -186,6 +191,7 @@ export class MessageRouter {
       if (this.config.INTENT_ROUTING_ENABLED && this.intentClassifier) {
         try {
           const intent = await this.intentClassifier.classify(text);
+          console.log(intent)
           if (intent === 'chitchat') {
             const memoryCtx = await this.memoryService.buildMemoryContextText({ ownerId });
 
@@ -317,6 +323,18 @@ export class MessageRouter {
     try {
       const currentDate = new Date(now).toLocaleDateString('en-CA');
       const userContext = await this.loadUserContext(ownerId, text);
+      console.log(JSON.stringify(
+        {
+          text,
+          history: [...state.turns],
+          summarize: true,
+          summaryMaxChars: 600,
+          maxRetries: 2,
+          fewShotExamples: this.fewShotExamples,
+          currentDate,
+          ...(userContext ? { userContext } : {}),
+        }
+      ))
       const result = await this.client.query(text, {
         history: [...state.turns],
         summarize: true,
@@ -326,8 +344,12 @@ export class MessageRouter {
         currentDate,
         ...(userContext ? { userContext } : {}),
       });
+      console.log(result)
 
       if (ackTimer) clearTimeout(ackTimer);
+
+      // Fire-and-forget catalog log; never delays or breaks the reply.
+      this.catalogLog?.record(ownerId, text, result);
 
       if (result.error) {
         const errReply = friendlyError(result);

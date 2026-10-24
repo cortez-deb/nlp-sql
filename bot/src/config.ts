@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
+import { createHash } from 'crypto';
 
 // Automatically load .env if available in process or parent directory
 if (typeof process.loadEnvFile === 'function') {
@@ -106,6 +107,17 @@ const rawConfigSchema = z
     MEMORY_DATABASE_URL: z.string().optional(),
     /** Days to keep conversation episodes. 0 disables the startup purge. */
     MEMORY_RETENTION_DAYS: numberFromString(90),
+
+    // Catalog / hybrid retrieval (Phase 6)
+    CATALOG_ENABLED: booleanFromString(false),
+    CATALOG_DATABASE_URL: z.string().optional(),
+    DATABASE_ID: z.string().optional(),
+    EMBEDDING_MODEL: z.string().default('gemini-embedding-001'),
+    EMBEDDING_DIM: numberFromString(768),
+    RETRIEVAL_LEG_DEPTH: numberFromString(30),
+    RETRIEVAL_RRF_K: numberFromString(60),
+    RETRIEVAL_MIN_SIM: numberFromString(0.5),
+    CATALOG_SYNC_INTERVAL_MINUTES: numberFromString(0),
   })
   .superRefine((data, ctx) => {
     if (data.MEMORY_ENABLED && !data.MEMORY_DATABASE_URL) {
@@ -113,6 +125,14 @@ const rawConfigSchema = z
         code: z.ZodIssueCode.custom,
         path: ['MEMORY_DATABASE_URL'],
         message: 'MEMORY_DATABASE_URL is required when MEMORY_ENABLED is true',
+      });
+    }
+    if (data.CATALOG_ENABLED && !(data.CATALOG_DATABASE_URL || data.MEMORY_DATABASE_URL)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CATALOG_DATABASE_URL'],
+        message:
+          'CATALOG_DATABASE_URL (or MEMORY_DATABASE_URL) is required when CATALOG_ENABLED is true',
       });
     }
     if (data.OPENWA_FLAVOR === 'openwa-gateway') {
@@ -137,7 +157,16 @@ const rawConfigSchema = z
 export type BotConfig = z.infer<typeof rawConfigSchema> & {
   apiKeyHeader: string;
   sendTextPath: string;
+  /** Effective catalog database id (explicit or derived from DB_HOST:DB_PORT/DB_NAME). */
+  catalogDatabaseId: string;
+  /** Effective catalog Postgres URL (CATALOG_DATABASE_URL or MEMORY_DATABASE_URL). */
+  catalogDatabaseUrl: string | undefined;
 };
+
+/** First 16 hex chars of sha256(`host:port/name`). */
+export function deriveDatabaseId(host: string, port: number, name: string): string {
+  return createHash('sha256').update(`${host}:${port}/${name}`).digest('hex').slice(0, 16);
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
   const result = rawConfigSchema.safeParse(env);
@@ -166,5 +195,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
     ...data,
     apiKeyHeader,
     sendTextPath,
+    catalogDatabaseId:
+      data.DATABASE_ID || deriveDatabaseId(data.DB_HOST, data.DB_PORT, data.DB_NAME),
+    catalogDatabaseUrl: data.CATALOG_DATABASE_URL || data.MEMORY_DATABASE_URL,
   };
 }

@@ -114,3 +114,65 @@ Send messages directly to the WhatsApp bot account from your allowlisted phone:
 - **Process Supervision & Health Monitoring**:
   - Run the bot under `systemd` or `PM2` with automatic restart on failure.
   - Monitor `GET /healthz` for health checks (reports `{ ok: true, db: boolean, uptimeSec: number }` with zero secrets).
+
+---
+
+## 6. Catalog & Hybrid Table Retrieval (Phase 6)
+
+For databases with many tables, the bot can pick the tables (and only the relevant
+columns) the LLM sees using a per-database catalog in Postgres: **BM25** (ParadeDB
+`pg_search`) + **vector** search (`pgvector`), fused with reciprocal rank fusion.
+It only changes what the LLM sees; `allowedTables`, validation, timeouts and the
+SELECT-only protections are untouched. With `CATALOG_ENABLED=0` (default) behaviour is
+identical to before. Any retrieval failure falls back to the built-in lexical ranker.
+
+### Postgres requirements (pinned versions)
+Developed and verified against:
+- **pgvector 0.8.1**
+- **pg_search 0.24.1** (AGPL), which must be in `shared_preload_libraries`
+  (`SHOW shared_preload_libraries;` must list `pg_search`, then restart Postgres).
+- Install both for your Postgres **major version**, then as a superuser run in the
+  catalog database: `CREATE EXTENSION vector; CREATE EXTENSION pg_search;`
+
+pg_search syntax changes between versions. This code uses (verified on 0.24.1):
+`CREATE INDEX ... USING bm25 (id, name_text, doc_text) WITH (key_field='id')`,
+the `|||` match operator and `pdb.score(id)`. If you use another version, re-check these
+(the integration test fails loudly if they are wrong). If extension or index creation
+fails the bot logs a message and runs without the catalog; it never crashes at startup.
+
+### Environment variables
+`CATALOG_ENABLED`, `CATALOG_DATABASE_URL` (defaults to `MEMORY_DATABASE_URL`),
+`DATABASE_ID` (default: first 16 hex chars of sha256 of `DB_HOST:DB_PORT/DB_NAME`),
+`EMBEDDING_MODEL` (default `gemini-embedding-001`), `EMBEDDING_DIM` (768),
+`RETRIEVAL_LEG_DEPTH` (30), `RETRIEVAL_RRF_K` (60), `RETRIEVAL_MIN_SIM` (0.5),
+`CATALOG_SYNC_INTERVAL_MINUTES` (0 = off). See `.env.example`.
+
+### Commands
+```bash
+npm run catalog:sync      # incremental: only changed items are embedded (advisory-locked)
+npm run catalog:rebuild   # wipe and re-embed everything (required after changing model/dim)
+npm run catalog:eval      # retrieval-only evaluation; add `-- --min-recall 0.8` for CI
+```
+Cron example (hourly): `0 * * * * cd /opt/nlsql/bot && npm run -s catalog:sync >> /var/log/nlsql-catalog.log 2>&1`
+
+If the stored embedding model/dimension differs from config, the catalog refuses to
+run and asks you to run `catalog:rebuild`.
+
+### Evaluation
+`eval/golden.json` is `[{ "question": "...", "expectedTables": ["..."] }]`, seeded from
+`config/examples.json` by `npm run catalog:seed-golden`. Add entries by hand, especially
+for questions that exposed a retrieval miss. The harness reports recall@3/5/8, MRR,
+average tables returned and p50/p95 latency for: lexical baseline, BM25 only,
+vector only and hybrid.
+
+### What is stored
+- `catalog_items`: per table and column, the enriched business name, split identifiers,
+  synonyms, description, use cases, example questions, sample values, an embedding and
+  hashes. Columns excluded by the enricher (PII pattern or `excludeColumns`) never reach it.
+- `catalog_query_log`: per database question: question text, retrieval mode, tables
+  offered, tables used, attempts, outcome. Owner-scoped with row-level security.
+  `/forget` deletes the owner's rows; retention follows `MEMORY_RETENTION_DAYS`.
+
+### Privacy and cost
+When enabled there is one extra embedding call per database question, and no extra LLM
+calls. **Question text and schema descriptions are sent to Google Gemini for embedding.**

@@ -1,4 +1,5 @@
 import { Pool, PoolClient } from 'pg';
+import { withOwner as sharedWithOwner } from './catalog/pgHelpers';
 
 
 export interface MemoryContext {
@@ -217,22 +218,8 @@ export class PostgresMemoryStore implements MemoryStore {
    */
   private async withOwner<T>(ctx: MemoryContext, fn: (client: PoolClient) => Promise<T>): Promise<T> {
     if (!this.isInitialised) throw new Error('Memory store not initialised');
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      // Set the session variable for RLS, local to this transaction
-      await client.query('SELECT set_config($1, $2, true)', ['app.owner_id', ctx.ownerId]);
-
-      const result = await fn(client);
-
-      await client.query('COMMIT');
-      return result;
-    } catch (e) {
-      await client.query('ROLLBACK');
-      throw e;
-    } finally {
-      client.release();
-    }
+    // Shared helper (catalog/pgHelpers.ts): BEGIN, set app.owner_id, COMMIT/ROLLBACK, release.
+    return sharedWithOwner(this.pool, ctx.ownerId, fn);
   }
 
   async getFact(ctx: MemoryContext, key: string): Promise<any> {

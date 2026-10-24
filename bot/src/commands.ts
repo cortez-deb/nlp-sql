@@ -2,6 +2,7 @@ import type { NLSQLClient } from 'nlsql';
 import type { ChatState } from './state';
 import type { GatewayAdapter } from './gateway';
 import type { MemoryStore } from './memory';
+import type { CatalogLog } from './catalog/queryLog';
 
 export interface CommandContext {
   chatId: string;
@@ -11,13 +12,14 @@ export interface CommandContext {
   client: NLSQLClient;
   gateway: GatewayAdapter;
   memoryStore?: MemoryStore;
+  catalogLog?: CatalogLog;
   onExportLast: () => Promise<void>;
 }
 
 let isRefreshing = false;
 
 export async function handleCommand(ctx: CommandContext): Promise<void> {
-  const { chatId, ownerId, state, commandText, client, gateway, memoryStore, onExportLast } = ctx;
+  const { chatId, ownerId, state, commandText, client, gateway, memoryStore, catalogLog, onExportLast } = ctx;
   const trimmed = commandText.trim();
   const parts = trimmed.split(/\s+/);
   const cmd = parts[0].toLowerCase();
@@ -140,6 +142,7 @@ export async function handleCommand(ctx: CommandContext): Promise<void> {
       
       try {
         await memoryStore.deleteAllForOwner({ ownerId });
+        if (catalogLog) await catalogLog.deleteOwner(ownerId);
         await gateway.sendText(chatId, 'I have forgotten all stored facts, preferences and history.');
       } catch (err: any) {
         await gateway.sendText(chatId, 'Failed to clear memory.');

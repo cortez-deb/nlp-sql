@@ -9,6 +9,7 @@ import {
   type NLSQLClientConfig,
   type ExportConfig,
   type FewShotExample,
+  type TableRetriever,
 } from 'nlsql';
 import { loadConfig } from './config';
 import { createLogger } from './logger';
@@ -20,6 +21,7 @@ import { buildServer } from './server';
 import { MemoryStore, PostgresMemoryStore, NoopMemoryStore } from './memory';
 import { createMemoryService, MemoryService } from './memoryService';
 import { IntentClassifier } from './intent';
+import { initCatalog, type CatalogRuntime } from './catalog/service';
 
 async function bootstrap() {
   // 1. Config
@@ -53,6 +55,19 @@ async function bootstrap() {
     },
   };
 
+  // Late-bound retriever: the catalog needs the client (for the enriched schema),
+  // so the client is given a proxy that is filled in once the catalog is ready.
+  // Only installed when CATALOG_ENABLED; otherwise behaviour is unchanged.
+  const retrieverRef: { current: TableRetriever | null } = { current: null };
+  if (config.CATALOG_ENABLED) {
+    clientConfig.retriever = {
+      retrieve: (opts) =>
+        retrieverRef.current
+          ? retrieverRef.current.retrieve(opts)
+          : Promise.reject(new Error('catalog not ready')),
+    };
+  }
+
   const client = new NLSQLClient(clientConfig);
 
   // 4. Initialise client / schema enrichment
@@ -77,6 +92,16 @@ async function bootstrap() {
       'Failed to initialise NLSQLClient during startup'
     );
     process.exit(1);
+  }
+
+  // 4b. Catalog (hybrid retrieval). Never fatal.
+  let catalog: CatalogRuntime | null = null;
+  if (config.CATALOG_ENABLED) {
+    catalog = await initCatalog(config, client, logger);
+    if (catalog) {
+      retrieverRef.current = catalog.retriever;
+      catalog.startTimer(config.CATALOG_SYNC_INTERVAL_MINUTES);
+    }
   }
 
   // 5. Export service + cleanup timer
@@ -214,6 +239,7 @@ async function bootstrap() {
     intentClassifier,
     memoryStore,
     memoryService,
+    catalogLog: catalog?.log,
     logger,
   });
 
@@ -267,6 +293,7 @@ async function bootstrap() {
       // Wait up to 10s for active tasks
       await new Promise((r) => setTimeout(r, 1000));
       await memoryStore.close();
+      if (catalog) await catalog.close();
       await client.close();
       logger.info('Shutdown complete');
     } catch (err: any) {

@@ -1,0 +1,8 @@
+[
+  {
+    "question": "How many total products do we have?",
+    "expectedTables": [
+      "products"
+    ]
+  }
+]

@@ -31,6 +31,9 @@ export { BaseLLM } from './llm/BaseLLM';
 export type { GenerateSQLInput, SummarizeInput } from './llm/BaseLLM';
 export { GeminiLLM } from './llm/GeminiLLM';
 
+// ── Phase 6: SQL table extraction helper ─────────────────────────────────────
+export { extractReferencedTables } from './validation/extractReferencedTables';
+
 // ── All shared types and interfaces ───────────────────────────────────────────
 export type {
   // Configuration
@@ -55,4 +58,8 @@ export type {
 
   // Validation
   ValidationResult,
+
+  // Phase 6: retrieval
+  TableRetriever,
+  RetrievalResult,
 } from './types';
