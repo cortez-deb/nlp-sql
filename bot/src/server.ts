@@ -129,6 +129,47 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     });
   });
 
+  app.get<{ Params: { owner: string; file: string } }>(
+    '/downloads/:owner/:file',
+    async (req, reply) => {
+      const { owner, file } = req.params;
+      if (
+        !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(owner) ||
+        !/^\d{8}-\d{6}_[a-z0-9-]{1,40}_[0-9a-f]{32}\.csv$/.test(file)
+      ) {
+        return reply.status(404).send({ error: 'Not Found' });
+      }
+
+      const rootDir = path.resolve(config.EXPORT_DOWNLOAD_DIR || '/var/www/downloads');
+      const filePath = path.resolve(rootDir, owner, file);
+      if (!filePath.startsWith(rootDir + path.sep)) {
+        return reply.status(404).send({ error: 'Not Found' });
+      }
+
+      try {
+        await fs.promises.access(filePath, fs.constants.R_OK);
+      } catch {
+        return reply.status(404).send({ error: 'Not Found' });
+      }
+
+      // Check sidecar expiration if present
+      const sidecarPath = filePath.replace(/\.csv$/, '.json');
+      try {
+        const rawSidecar = await fs.promises.readFile(sidecarPath, 'utf8');
+        const sidecar = JSON.parse(rawSidecar) as { expiresAt?: string };
+        if (sidecar.expiresAt && Date.now() > Date.parse(sidecar.expiresAt)) {
+          return reply.status(410).send({ error: 'Export link has expired' });
+        }
+      } catch {
+        // Sidecar missing or unreadable; still serve CSV if present
+      }
+
+      reply.header('Content-Type', 'text/csv; charset=utf-8');
+      reply.header('Content-Disposition', `attachment; filename="${file}"`);
+      return reply.send(fs.createReadStream(filePath));
+    }
+  );
+
   app.post<{ Params: { token: string } }>(
     '/webhook/:token',
     async (req, reply) => {

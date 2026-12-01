@@ -1,8 +1,10 @@
 import type { NLSQLClient } from 'nlsql';
+import type { Pool } from 'pg';
 import type { ChatState } from './state';
 import type { GatewayAdapter } from './gateway';
 import type { MemoryStore } from './memory';
 import type { CatalogLog } from './catalog/queryLog';
+import { runTool } from './tools/index';
 
 export interface CommandContext {
   chatId: string;
@@ -14,16 +16,21 @@ export interface CommandContext {
   memoryStore?: MemoryStore;
   catalogLog?: CatalogLog;
   onExportLast: () => Promise<void>;
+  /** Control-plane pool for knowledge base search (optional). */
+  controlPool?: Pool;
+  geminiApiKey?: string;
+  locale?: string;
 }
 
 let isRefreshing = false;
 
 export async function handleCommand(ctx: CommandContext): Promise<void> {
-  const { chatId, ownerId, state, commandText, client, gateway, memoryStore, catalogLog, onExportLast } = ctx;
+  const { chatId, ownerId, state, commandText, client, gateway, memoryStore, catalogLog, onExportLast, controlPool, geminiApiKey, locale } = ctx;
   const trimmed = commandText.trim();
   const parts = trimmed.split(/\s+/);
   const cmd = parts[0].toLowerCase();
   const arg = parts.slice(1).join(' ').toLowerCase();
+  const argRaw = parts.slice(1).join(' '); // preserve original casing for queries
 
   switch (cmd) {
     case '/help': {
@@ -41,7 +48,9 @@ export async function handleCommand(ctx: CommandContext): Promise<void> {
         '• */tables* - List available database tables',
         '• */sql* - Show SQL query for the last answer',
         '• */csv* - Export last query results as CSV',
-        '• */memory* - Show stored facts, preferences and history count',
+        '• */kb <query>* - Search uploaded documents (knowledge base)',
+        '• */memories <query>* - Search your stored facts, preferences & history',
+        '• */memory* - Show all stored facts, preferences and history count',
         '• */forget* - Delete all stored facts, preferences and history',
         '• */reset* - Clear conversation history',
         '• */refresh* [all] - Refresh schema enrichment',
@@ -90,6 +99,56 @@ export async function handleCommand(ctx: CommandContext): Promise<void> {
       } else {
         await gateway.sendText(chatId, 'No query yet.');
       }
+      return;
+    }
+
+    case '/kb':
+    case '/knowledgebase':
+    case '/search': {
+      if (!argRaw) {
+        await gateway.sendText(chatId, 'Usage: */kb <query>* — search uploaded documents.');
+        return;
+      }
+      if (!controlPool) {
+        await gateway.sendText(chatId, 'Knowledge base search is not configured (missing CONTROL_DATABASE_URL).');
+        return;
+      }
+      const reply = await runTool(
+        { tool: 'search_knowledgebase', query: argRaw },
+        {
+          chatId,
+          ownerId,
+          memoryStore: memoryStore ?? ({} as MemoryStore),
+          controlPool,
+          geminiApiKey: geminiApiKey ?? '',
+          locale,
+        },
+      );
+      await gateway.sendText(chatId, reply);
+      return;
+    }
+
+    case '/memories': {
+      if (!memoryStore) {
+        await gateway.sendText(chatId, 'Memory is disabled.');
+        return;
+      }
+      if (!argRaw) {
+        await gateway.sendText(chatId, 'Usage: */memories <query>* — search stored facts, preferences & history.');
+        return;
+      }
+      const reply = await runTool(
+        { tool: 'search_memories', query: argRaw },
+        {
+          chatId,
+          ownerId,
+          memoryStore,
+          controlPool: controlPool as Pool,
+          geminiApiKey: geminiApiKey ?? '',
+          locale,
+        },
+      );
+      await gateway.sendText(chatId, reply);
       return;
     }
 

@@ -1,3 +1,4 @@
+import type { Pool } from 'pg';
 import {
   detectExportIntent,
   type NLSQLClient,
@@ -16,6 +17,9 @@ import { MemoryStore } from './memory';
 import { MemoryService, formatHistoryReply } from './memoryService';
 import { detectHistoryRequest, type HistoryRequest } from './history';
 import type { CatalogLog } from './catalog/queryLog';
+import { resolveCompanyId, runTool } from './tools/index';
+import type { AssistantAgent } from './assistant';
+import type { ExportQueue } from './exportQueue';
 
 /** Max time to wait for preference lookup before querying without it. */
 const USER_CONTEXT_TIMEOUT_MS = 1500;
@@ -30,11 +34,14 @@ export interface RouterDependencies {
   semaphore: Semaphore;
   exportService?: CsvExportService | null;
   exportConfig?: ExportConfig | null;
+  exportQueue?: ExportQueue | null;
   fewShotExamples?: FewShotExample[];
   intentClassifier?: IntentClassifier;
   memoryStore: MemoryStore;
   memoryService: MemoryService;
   catalogLog?: CatalogLog;
+  controlPool?: Pool;
+  assistant?: AssistantAgent;
   logger?: any;
   now?: () => number;
 }
@@ -55,11 +62,14 @@ export class MessageRouter {
   private semaphore: Semaphore;
   private exportService?: CsvExportService | null;
   private exportConfig?: ExportConfig | null;
+  private exportQueue?: ExportQueue | null;
   private fewShotExamples: FewShotExample[];
   private intentClassifier?: IntentClassifier;
   private memoryStore: MemoryStore;
   private memoryService: MemoryService;
   private catalogLog?: CatalogLog;
+  private controlPool?: Pool;
+  private assistant?: AssistantAgent;
   private logger?: any;
   private getNow: () => number;
 
@@ -73,11 +83,14 @@ export class MessageRouter {
     this.semaphore = deps.semaphore;
     this.exportService = deps.exportService;
     this.exportConfig = deps.exportConfig;
+    this.exportQueue = deps.exportQueue;
     this.fewShotExamples = deps.fewShotExamples ?? [];
     this.intentClassifier = deps.intentClassifier;
     this.memoryStore = deps.memoryStore;
     this.memoryService = deps.memoryService;
     this.catalogLog = deps.catalogLog;
+    this.controlPool = deps.controlPool;
+    this.assistant = deps.assistant;
     this.logger = deps.logger;
     this.getNow = deps.now ?? (() => Date.now());
   }
@@ -120,7 +133,10 @@ export class MessageRouter {
       return;
     }
 
-    const ownerId = decision.ownerId;
+    const companyId = this.controlPool
+      ? await resolveCompanyId(this.controlPool, msg.chatId).catch(() => null)
+      : null;
+    const ownerId = companyId ? `${companyId}_${decision.ownerId}` : decision.ownerId;
     const state = this.stateStore.get(msg.chatId);
 
     // Ensure the identity is recorded in memory if enabled
@@ -166,6 +182,9 @@ export class MessageRouter {
           gateway: this.gateway,
           memoryStore: this.config.MEMORY_ENABLED ? this.memoryStore : undefined,
           catalogLog: this.catalogLog,
+          controlPool: this.controlPool,
+          geminiApiKey: this.config.GEMINI_API_KEY,
+          locale: this.config.LOCALE,
           onExportLast: () =>
             this.handleExport({ kind: 'last' }, msg.chatId, ownerId, state),
         });
@@ -186,6 +205,38 @@ export class MessageRouter {
           await this.handleHistory(historyReq, msg, ownerId, state);
           return;
         }
+      }
+
+      if (this.assistant) {
+        const now = this.getNow();
+        const rl = this.rateLimiter.check(msg.chatId, now);
+        if (!rl.allowed) {
+          const replyText =
+            rl.reason === 'daily'
+              ? 'Daily limit reached.'
+              : 'Slow down a little, try again in a minute.';
+          await this.gateway.sendText(msg.chatId, replyText);
+          return;
+        }
+        this.rateLimiter.record(msg.chatId, now);
+
+        if (this.gateway.sendTyping) {
+          this.gateway.sendTyping(msg.chatId, 'typing').catch(() => {});
+        }
+        try {
+          const reply = await this.assistant.respond({
+            text,
+            chatId: msg.chatId,
+            ownerId,
+            state,
+          });
+          await this.gateway.sendText(msg.chatId, reply);
+        } finally {
+          if (this.gateway.sendTyping) {
+            this.gateway.sendTyping(msg.chatId, 'paused').catch(() => {});
+          }
+        }
+        return;
       }
 
       if (this.config.INTENT_ROUTING_ENABLED && this.intentClassifier) {
@@ -253,6 +304,53 @@ export class MessageRouter {
               await this.gateway.sendText(msg.chatId, 'I don\'t remember anything specific yet.');
             }
             return;
+          } else if (intent === 'search_knowledgebase') {
+            if (!this.controlPool) {
+              await this.gateway.sendText(
+                msg.chatId,
+                'Knowledge base search is not configured (missing CONTROL_DATABASE_URL).'
+              );
+              return;
+            }
+            const cleanQuery = text
+              .replace(/^(?:search\s+(?:the\s+)?(?:kb|knowledge\s*base|docs|documents?)|look\s*up\s+in\s+(?:kb|knowledge\s*base|documents?))[:\s]*/i, '')
+              .trim();
+            const reply = await runTool(
+              { tool: 'search_knowledgebase', query: cleanQuery },
+              {
+                chatId: msg.chatId,
+                ownerId,
+                memoryStore: this.memoryStore,
+                controlPool: this.controlPool,
+                geminiApiKey: this.config.GEMINI_API_KEY,
+                locale: this.config.LOCALE,
+              }
+            );
+            await this.gateway.sendText(msg.chatId, reply);
+            return;
+
+          } else if (intent === 'search_memories') {
+            if (!this.config.MEMORY_ENABLED) {
+              await this.gateway.sendText(msg.chatId, 'Memory is disabled.');
+              return;
+            }
+            const cleanQuery = text
+              .replace(/^(?:search\s+(?:my\s+)?memor(?:y|ies)|find\s+in\s+(?:my\s+)?memor(?:y|ies))[:\s]*/i, '')
+              .trim() || text;
+            const reply = await runTool(
+              { tool: 'search_memories', query: cleanQuery },
+              {
+                chatId: msg.chatId,
+                ownerId,
+                memoryStore: this.memoryStore,
+                controlPool: this.controlPool as Pool,
+                geminiApiKey: this.config.GEMINI_API_KEY,
+                locale: this.config.LOCALE,
+              }
+            );
+            await this.gateway.sendText(msg.chatId, reply);
+            return;
+
           }
         } catch (err: any) {
           this.logger?.warn(
@@ -335,16 +433,18 @@ export class MessageRouter {
           ...(userContext ? { userContext } : {}),
         }
       ))
+      console.log("--------------------")
+      console.log("[router] Executing query for ownerId:", ownerId, "chatId:", maskSenderId(msg.chatId), "text length:", text.length, "userContext length:", userContext.length)
       const result = await this.client.query(text, {
         history: [...state.turns],
         summarize: true,
         summaryMaxChars: 600,
-        maxRetries: 2,
+        maxRetries: this.config.SQL_MAX_RETRIES ?? 12,
         fewShotExamples: this.fewShotExamples,
         currentDate,
         ...(userContext ? { userContext } : {}),
       });
-      console.log(result)
+      console.log("[router] Query result for ownerId:", ownerId, "chatId:", maskSenderId(msg.chatId), "rowCount:", result.rowCount, "error:", result.error ? result.errorKind : "none", "timing:", result.timing, "result size:", formatBytes(JSON.stringify(result).length))
 
       if (ackTimer) clearTimeout(ackTimer);
 
@@ -537,7 +637,7 @@ export class MessageRouter {
       const result = await this.client.query(intent.question, {
         history: [...state.turns],
         summarize: false,
-        maxRetries: 2,
+        maxRetries: this.config.SQL_MAX_RETRIES ?? 12,
         fewShotExamples: this.fewShotExamples,
         currentDate,
       });
@@ -564,7 +664,24 @@ export class MessageRouter {
       }
     }
 
-    // Ack timer after 4s
+    if (this.exportQueue) {
+      const status = this.exportQueue.enqueue({
+        ownerId,
+        chatId,
+        sql: sqlToExport,
+        question: questionText,
+      });
+      const positionText = status.position > 1
+        ? ` It is queued at position ${status.position}.`
+        : '';
+      await this.gateway.sendText(
+        chatId,
+        `Export job ${status.id} has been queued.${positionText} I’ll notify you here when it is ready.`,
+      );
+      return;
+    }
+
+    // Compatibility fallback when no queue is configured.
     let ackTimer: NodeJS.Timeout | null = null;
     ackTimer = setTimeout(async () => {
       try {

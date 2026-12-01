@@ -1,3 +1,4 @@
+import { Pool } from 'pg';
 import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
@@ -22,6 +23,8 @@ import { MemoryStore, PostgresMemoryStore, NoopMemoryStore } from './memory';
 import { createMemoryService, MemoryService } from './memoryService';
 import { IntentClassifier } from './intent';
 import { initCatalog, type CatalogRuntime } from './catalog/service';
+import { AssistantAgent } from './assistant';
+import { ExportQueue } from './exportQueue';
 
 async function bootstrap() {
   // 1. Config
@@ -59,14 +62,12 @@ async function bootstrap() {
   // so the client is given a proxy that is filled in once the catalog is ready.
   // Only installed when CATALOG_ENABLED; otherwise behaviour is unchanged.
   const retrieverRef: { current: TableRetriever | null } = { current: null };
-  if (config.CATALOG_ENABLED) {
     clientConfig.retriever = {
       retrieve: (opts) =>
         retrieverRef.current
           ? retrieverRef.current.retrieve(opts)
           : Promise.reject(new Error('catalog not ready')),
     };
-  }
 
   const client = new NLSQLClient(clientConfig);
 
@@ -163,6 +164,9 @@ async function bootstrap() {
 
   // 7. Gateway adapter & Router
   const gateway = createGateway(config);
+  const exportQueue = exportService
+    ? new ExportQueue(exportService, gateway, exportConfig, logger)
+    : null;
   const accessController = new AccessController(
     config.ALLOWED_SENDERS,
     config.MAX_MESSAGE_AGE_SEC
@@ -225,6 +229,28 @@ async function bootstrap() {
       });
   }
 
+  const controlPool = config.CONTROL_DATABASE_URL
+    ? new Pool({ connectionString: config.CONTROL_DATABASE_URL })
+    : undefined;
+
+  if (controlPool) {
+    logger.info('Control plane pool configured for knowledge base search');
+  }
+
+  const assistant = new AssistantAgent({
+    config,
+    client,
+    memoryStore,
+    memoryService,
+    controlPool,
+    catalogLog: catalog?.log,
+    fewShotExamples,
+    exportService,
+    exportConfig,
+    exportQueue,
+    logger,
+  });
+
   const router = new MessageRouter({
     config,
     client,
@@ -235,11 +261,14 @@ async function bootstrap() {
     semaphore,
     exportService,
     exportConfig,
+    exportQueue,
     fewShotExamples,
     intentClassifier,
     memoryStore,
     memoryService,
     catalogLog: catalog?.log,
+    controlPool,
+    assistant,
     logger,
   });
 
@@ -293,6 +322,7 @@ async function bootstrap() {
       // Wait up to 10s for active tasks
       await new Promise((r) => setTimeout(r, 1000));
       await memoryStore.close();
+      if (controlPool) await controlPool.end();
       if (catalog) await catalog.close();
       await client.close();
       logger.info('Shutdown complete');

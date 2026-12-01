@@ -1,6 +1,12 @@
 import { z } from 'zod';
 
-export type Intent = 'database_question' | 'memory_write' | 'memory_read' | 'chitchat';
+export type Intent =
+  | 'database_question'
+  | 'memory_write'
+  | 'memory_read'
+  | 'search_knowledgebase'
+  | 'search_memories'
+  | 'chitchat';
 
 export interface LLMProvider {
   generateText(prompt: string): Promise<string>;
@@ -8,7 +14,14 @@ export interface LLMProvider {
 
 export class IntentClassifier {
   private schema = z.object({
-    intent: z.enum(['database_question', 'memory_write', 'memory_read', 'chitchat']),
+    intent: z.enum([
+      'database_question',
+      'memory_write',
+      'memory_read',
+      'search_knowledgebase',
+      'search_memories',
+      'chitchat',
+    ]),
   });
 
   constructor(private llm?: LLMProvider) {}
@@ -20,6 +33,12 @@ export class IntentClassifier {
     const lower = trimmed.toLowerCase();
 
     // Cheap deterministic rules first
+    if (/^(search\s+(?:the\s+)?(?:kb|knowledge\s*base|docs|documents?)|look\s*up\s+in\s+(?:kb|knowledge\s*base|documents?))\b/i.test(lower)) {
+      return 'search_knowledgebase';
+    }
+    if (/^(search\s+(?:my\s+)?memor(?:y|ies)|find\s+in\s+(?:my\s+)?memor(?:y|ies))\b/i.test(lower)) {
+      return 'search_memories';
+    }
     if (/^(my name is|remember that|i like|i prefer|i want|call me) /i.test(lower)) {
       return 'memory_write';
     }
@@ -42,14 +61,16 @@ export class IntentClassifier {
     // Small LLM call for ambiguous messages
     try {
       const prompt = `Classify the following user message into one of these exact intents:
-- "database_question": Asking for data, numbers, reports, querying a database.
+- "database_question": Asking for data, numbers, reports, querying a SQL database.
+- "search_knowledgebase": Asking about uploaded documents, policies, guides, manuals, PDFs, or searching the knowledge base.
+- "search_memories": Asking to search stored personal memories, preferences, facts, or past questions by keyword.
 - "memory_write": The user is telling you a fact about themselves to remember, like their name or a preference.
-- "memory_read": The user is asking you to recall a fact about themselves or a previous conversation.
+- "memory_read": The user is asking you to recall a direct fact about themselves (e.g. "what is my name?").
 - "chitchat": General conversation, greetings, pleasantries.
 
 Message: "${text}"
 
-Respond with ONLY a valid JSON object matching this schema: {"intent": "database_question" | "memory_write" | "memory_read" | "chitchat"}
+Respond with ONLY a valid JSON object matching this schema: {"intent": "database_question" | "search_knowledgebase" | "search_memories" | "memory_write" | "memory_read" | "chitchat"}
 Do not include markdown blocks or any other text.`;
       
       const response = await this.llm.generateText(prompt);

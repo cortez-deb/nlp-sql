@@ -118,6 +118,11 @@ const rawConfigSchema = z
     RETRIEVAL_RRF_K: numberFromString(60),
     RETRIEVAL_MIN_SIM: numberFromString(0.5),
     CATALOG_SYNC_INTERVAL_MINUTES: numberFromString(0),
+
+    // Control plane DB (nlsqlcontrol) — used by kb search tool
+    CONTROL_DATABASE_URL: z.string().optional(),
+    ASSISTANT_MAX_STEPS: numberFromString(12),
+    SQL_MAX_RETRIES: numberFromString(12),
   })
   .superRefine((data, ctx) => {
     if (data.MEMORY_ENABLED && !data.MEMORY_DATABASE_URL) {

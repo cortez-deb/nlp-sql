@@ -56,23 +56,6 @@ export interface NLSQLClientConfig {
   };
 }
 
-const RETRYABLE_CODES = new Set([
-  'ER_BAD_FIELD_ERROR',
-  'ER_NO_SUCH_TABLE',
-  'ER_PARSE_ERROR',
-  'ER_WRONG_VALUE_COUNT_ON_ROW',
-  'ER_NON_UNIQ_ERROR',
-  'ER_WRONG_FIELD_WITH_GROUP',
-]);
-
-const RETRYABLE_ERRNOS = new Set([1054, 1146, 1064, 1136, 1052, 1055]);
-
-function isRetryableMySQLError(err: any): boolean {
-  if (!err) return false;
-  if (err.code && RETRYABLE_CODES.has(String(err.code))) return true;
-  if (err.errno && RETRYABLE_ERRNOS.has(Number(err.errno))) return true;
-  return false;
-}
 
 function isTimeoutMySQLError(err: any): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -308,6 +291,14 @@ export class NLSQLClient {
       });
       validationMs += Date.now() - valStart;
 
+      console.log('[nlsql] generated SQL:', {
+        attempt: attempts,
+        question,
+        sql,
+        isValid: validation.isValid,
+        ...(validation.isValid ? {} : { kind: validation.kind, reason: validation.reason }),
+      });
+
       if (!validation.isValid) {
         if (validation.kind === 'unable') {
           return {
@@ -369,6 +360,24 @@ export class NLSQLClient {
           timeoutMs: queryTimeoutMs,
         });
         executionMs += Date.now() - execStart;
+
+        // If the query returned 0 rows on the first attempt, feed that back so
+        // the LLM can reconsider table / column names. Only retry once for
+        // empty results to avoid looping on legitimately empty data.
+        const emptyRetryLimit = 2;
+        if (execRes.rows.length === 0 && attempts <= emptyRetryLimit && attempts <= maxRetries) {
+          console.log('[nlsql] query returned 0 rows — feeding back to LLM for retry', { attempt: attempts, sql });
+          previousAttempt = {
+            sql,
+            error:
+              'Query executed but returned 0 rows. ' +
+              'Double-check that every table and column name is an exact match ' +
+              'from the schema provided — do not guess or invent names. ' +
+              'Only use table names listed in the schema context.',
+          };
+          continue;
+        }
+
         successfulRows = execRes.rows;
         isTruncated = execRes.truncated;
         break;
@@ -376,29 +385,13 @@ export class NLSQLClient {
         executionMs += Date.now() - execStart;
         const errMsg = err instanceof Error ? err.message : String(err);
 
-        if (isRetryableMySQLError(err)) {
-          // Retry widening: if context was narrowed, expand it for next attempt.
-          if (wasNarrowed && !didWiden) {
-            const wideMax = Math.min(maxContextTables * 2, 20);
-            const wider = await this.enricher
-              .findRelevantTables(question, wideMax)
-              .catch(() => contextTables);
-            if (wider.length > contextTables.length) {
-              contextTables = wider;
-              columnsByTable = undefined; // no column pruning on widened context
-              retrievalMode = 'widened';
-              didWiden = true;
-            }
-          }
-          previousAttempt = { sql, error: errMsg };
-          continue;
-        } else {
-          const isTimeout = isTimeoutMySQLError(err);
+        const isTimeout = isTimeoutMySQLError(err);
+        if (isTimeout) {
           return {
             sql,
             results: null,
             error: `Query execution failed: ${errMsg}`,
-            errorKind: isTimeout ? 'timeout' : 'db',
+            errorKind: 'timeout',
             attempts,
             truncated: false,
             rowCount: 0,
@@ -413,6 +406,25 @@ export class NLSQLClient {
             },
           };
         }
+
+        // All non-timeout DB errors (table not found, bad column, parse
+        // error, etc.) are fed back to the LLM as a retry hint.
+        // Retry widening: if context was narrowed, expand it for next attempt.
+        console.log('[nlsql] DB execution error — retrying with feedback', { attempt: attempts, error: errMsg, sql });
+        if (wasNarrowed && !didWiden) {
+          const wideMax = Math.min(maxContextTables * 2, 20);
+          const wider = await this.enricher
+            .findRelevantTables(question, wideMax)
+            .catch(() => contextTables);
+          if (wider.length > contextTables.length) {
+            contextTables = wider;
+            columnsByTable = undefined; // no column pruning on widened context
+            retrievalMode = 'widened';
+            didWiden = true;
+          }
+        }
+        previousAttempt = { sql, error: errMsg };
+        continue;
       }
     }
 

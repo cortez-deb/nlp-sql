@@ -122,11 +122,12 @@ export class AccessController {
 
     // Text content checks
     const trimmed = msg.text.trim();
+    console.log(`[access] Checking message from ${maskSenderId(msg.senderId)}: "${trimmed}"`);
     if (!trimmed) {
       return { allowed: false, reason: 'empty' };
     }
 
-    if (trimmed.length > 1000) {
+    if (trimmed.length > 2000) {
       return {
         allowed: false,
         reason: 'too_long',
