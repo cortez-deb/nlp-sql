@@ -1,46 +1,82 @@
-# nlsql
+# NLSQL
 
-**Natural Language to SQL** — Ask questions in plain English, get database results back.
+NLSQL turns natural-language questions into validated, read-only MySQL queries and optional formatted answers. This monorepo contains:
 
-`nlsql` connects to your MySQL database, uses Google Gemini via LangChain to understand your schema and the user's question, generates AST-validated read-only SQL queries with automatic retries and summarization, and returns structured results.
+- **`nlsql` library** — the TypeScript/Node.js natural-language-to-SQL engine
+- **`nlsql-bot`** — a Fastify WhatsApp webhook service with access control, memory, CSV exports, and hybrid schema retrieval
+- **NLSQL Control** — a Next.js control plane for companies, users, WhatsApp numbers, documents, memories, reports, and database configuration
 
----
-
-## How it works
-
+```text
+WhatsApp / control plane
+          │
+          ▼
+  nlsql-bot webhook service
+          ├── intent routing and conversation memory
+          ├── Postgres hybrid catalog retrieval
+          └── NLSQL library
+                    ├── schema enrichment (Gemini)
+                    ├── SQL generation
+                    ├── AST validation
+                    └── MySQL read-only execution
 ```
-User question → [Retrieve schema context] → [LLM generates SQL]
-              → [AST Validate: SELECT only] → [Execute with timeout] → [Summarize] → Results
-```
 
-The **enrichment pipeline** (run once at setup) uses LLM to translate your technical schema into business-friendly descriptions, stored by default in a local file (`./.nlsql/enrichment.json`). This powers accurate natural language matching at query time.
+## Requirements
 
----
+- Node.js 20+
+- MySQL for the queried business database
+- Google Gemini API key
+- Optional PostgreSQL for bot memory and catalog hybrid retrieval
+- Optional WhatsApp gateway: `openwa-gateway` or `wa-automate`
+- Optional Next.js control plane
 
-## Installation
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `src/` | Public `nlsql` library |
+| `tests/unit/` | Library unit tests |
+| `bot/` | WhatsApp webhook service |
+| `web/` | Next.js control plane |
+| `docs/EXPORT_CONTRACT.md` | Contract for authenticated CSV download delivery |
+| `shop_sample.sql` | Sample MySQL schema/data |
+| `PHASE0_SPEC.md`–`PHASE6_SPEC.md` | Historical implementation specifications |
+
+## Library
+
+### Install
 
 ```bash
-npm install nlsql
+npm install
+npm run build
 ```
 
----
+The package requires Node.js 20 or newer. The published entry point is `dist/index.js`, and public exports are declared in `src/index.ts`.
 
-## Quick Start
+### Environment
 
-Set environment variables:
-- `DB_HOST` (default `localhost`)
-- `DB_USER`
-- `DB_PASSWORD`
-- `DB_NAME`
-- `GEMINI_API_KEY`
-- `GEMINI_MODEL` (e.g., `gemini-2.0-flash`)
+Copy `.env.example`, then provide database and Gemini credentials:
+
+```dotenv
+DB_HOST=localhost
+DB_PORT=3306
+DB_USER=nlsql_user
+DB_PASSWORD=change-me
+DB_NAME=shop
+GEMINI_API_KEY=change-me
+GEMINI_MODEL=gemini-2.0-flash
+```
+
+Use a dedicated MySQL account with only `SELECT` privileges.
+
+### Basic use
 
 ```typescript
 import { NLSQLClient } from 'nlsql';
 
 const client = new NLSQLClient({
   db: {
-    host: process.env.DB_HOST || 'localhost',
+    host: process.env.DB_HOST!,
+    port: Number(process.env.DB_PORT ?? 3306),
     user: process.env.DB_USER!,
     password: process.env.DB_PASSWORD!,
     database: process.env.DB_NAME!,
@@ -48,177 +84,221 @@ const client = new NLSQLClient({
   llm: {
     provider: 'gemini',
     apiKey: process.env.GEMINI_API_KEY!,
-    model: process.env.GEMINI_MODEL!,
+    model: process.env.GEMINI_MODEL ?? 'gemini-2.0-flash',
   },
-  storage: {
-    type: 'file',
-    path: './.nlsql/enrichment.json',
-  },
+  storage: { type: 'file', path: './.nlsql/enrichment.json' },
+  security: { queryTimeoutMs: 10_000, maxRows: 1_000 },
 });
 
-// Setup & enrichment (run once or skip if stored enrichment is fresh)
-await client.initialise({ forceRefresh: false }, (p) => {
-  console.log(`Enriching ${p.tableName}... (${p.completed}/${p.total})`);
+await client.initialise({ forceRefresh: false }, (progress) => {
+  console.log(`${progress.tableName}: ${progress.completed}/${progress.total}`);
 });
 
-// Query in plain English with history, retry, and summarization
-const result = await client.query('Who are our top 5 customers by total spend?', {
-  summarize: true,
-  summaryMaxChars: 600,
-  maxRetries: 2,
-  history: [
-    {
-      question: 'Show all customer count',
-      sql: 'SELECT COUNT(id) AS count FROM customers',
-      rowCount: 1,
-    }
-  ],
-});
+const result = await client.query(
+  'Who are our top 5 customers by total spend?',
+  { summarize: true, maxRetries: 2, maxRows: 100 },
+);
 
-if (result.error) {
-  console.error('Error:', result.error);
-} else {
-  console.log('Generated SQL:', result.sql);
-  console.log('Attempts:', result.attempts);
-  console.log('Summary:', result.summary);
-  console.table(result.results);
-}
-
+console.log(result.sql);
+console.log(result.results);
+console.log(result.summary);
 await client.close();
 ```
 
----
+`initialise()` opens the database pool and optionally enriches the schema. `query()` retrieves relevant schema context, generates SQL, validates it, executes it, retries recoverable errors, and optionally summarizes the preview.
 
-## API Reference
+### Public exports
 
-### `new NLSQLClient(config)`
+The package exports:
 
-```typescript
-const client = new NLSQLClient({
-  db: {
-    host: string;
-    port?: number;             // default: 3306
-    user: string;
-    password: string;
-    database: string;
-    connectionLimit?: number;  // default: 5
-    connectTimeout?: number;   // default: 10000ms
-    ssl?: any;
-  },
-  llm: {
-    provider: 'gemini';
-    apiKey: string;
-    model: string;
-    temperature?: number;       // default: 0.1
-  },
-  storage?: { type: 'file'; path?: string }
-          | { type: 'mysql'; admin?: MySQLConnectionConfig };
-  security?: { queryTimeoutMs?: number; maxRows?: number };
-  schema?: { excludeTables?: string[]; excludeColumns?: string[] };
-});
-```
+- `NLSQLClient`, `SqlRejectedError`
+- `CsvExportService`, `loadExportConfigFromEnv`, `detectExportIntent`, `cleanupExpired`, `startCleanupTimer`
+- `FileEnrichmentStore` and MySQL enrichment stores
+- `GeminiLLM` and `BaseLLM`
+- `extractReferencedTables`
+- Shared schema, query, export, validation, and retrieval types
 
----
+## Schema enrichment
 
-### `client.initialise(enrichOptions?, onProgress?)`
-
-Opens connection pool and initializes storage.
+The enrichment pass converts technical table and column metadata into business-friendly names, descriptions, synonyms, and example questions. It is stored by default in `./.nlsql/enrichment.json`.
 
 ```typescript
-await client.initialise(
-  { forceRefresh: false },
-  (p) => console.log(`${p.tableName} (${p.completed}/${p.total})`)
-);
+await client.initialise();
+await client.enrich({ forceRefresh: false });
 ```
 
----
+Use `schema.excludeTables` and `schema.excludeColumns` to prevent sensitive tables or columns from entering enrichment context.
 
-### `client.query(question, options?)`
+PII-like names matching the library's built-in pattern—including passwords, secrets, tokens, API keys, SSNs, card numbers, CVVs, and IBANs—are excluded from schema sampling and LLM context.
 
-Translates a question into SQL, validates, executes, retries on syntax/schema errors, and optionally summarizes results.
+## CSV exports
 
 ```typescript
-const result = await client.query('Show me pending orders', {
-  maxRows: 100,
-  maxRetries: 2,
-  summarize: true,
-  summaryMaxChars: 600,
-  dialect: 'mysql',
-  history: [],
-});
-```
+import {
+  CsvExportService,
+  loadExportConfigFromEnv,
+  startCleanupTimer,
+} from 'nlsql';
 
-**Returns `QueryResult`:**
-```typescript
-{
-  sql: string | null;
-  results: Record<string, unknown>[] | null;
-  error: string | null;
-  attempts: number;
-  truncated: boolean;
-  rowCount: number;
-  summary?: string;
-  columns?: string[];
-  timing: {
-    retrievalMs: number;
-    generationMs: number;
-    validationMs: number;
-    executionMs: number;
-    summaryMs?: number;
-    totalMs: number;
-  };
-}
-```
-
----
-
-## Exporting to CSV
-
-`CsvExportService` re-runs a query as a stream (not the 1000-row preview), writes
-it to `<EXPORT_ROOT_DIR>/<ownerId>/<fileName>.csv` plus a `.json` sidecar, and
-returns a download URL. A separate web app is expected to serve the files; see
-[docs/EXPORT_CONTRACT.md](docs/EXPORT_CONTRACT.md).
-
-```ts
-import { NLSQLClient, CsvExportService, loadExportConfigFromEnv, startCleanupTimer } from 'nlsql';
-
-const exportConfig = loadExportConfigFromEnv(); // validates EXPORT_* env vars, see .env.example
+const exportConfig = loadExportConfigFromEnv();
 const exporter = new CsvExportService(client, exportConfig);
-startCleanupTimer(exportConfig); // removes expired files; call once at startup
+const cleanup = startCleanupTimer(exportConfig);
 
-const result = await client.query('top 5 customers by spend');
-if (result.error === null && result.sql) {
-  const out = await exporter.export({ ownerId: '254712345678', sql: result.sql, question: 'top 5 customers by spend' });
-  if (out.ok) console.log(out.url, out.rowCount, out.truncated);
-  else console.log(out.code); // EMPTY | REJECTED | TIMEOUT | DB_ERROR | IO_ERROR | BAD_OWNER
+const query = await client.query('Top 5 customers by spend');
+if (!query.error && query.sql) {
+  const result = await exporter.export({
+    ownerId: '254712345678',
+    sql: query.sql,
+    question: 'Top 5 customers by spend',
+  });
+  console.log(result);
 }
+cleanup.stop();
 ```
 
-- The SQL is **re-validated** on export, so it is safe to keep it in chat state.
-- Exports are capped by rows (`EXPORT_MAX_ROWS`, default 100,000), size
-  (`EXPORT_MAX_MB`, default 50) and time (`EXPORT_TIMEOUT_MS`, default 60s);
-  `truncated`/`truncatedReason` tell you when a cap was hit. The size cap is
-  approximate: the file can exceed it by a few KB.
-- `ownerId` must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. Never pass a raw chat id.
-- Cells that spreadsheets would execute as formulas (`=`, `+`, `-`, `@`) are
-  prefixed with `'`, so `=1+1` shows as text.
-- Known limitation: if a query returns two columns with the same name (e.g.
-  `SELECT a.id, b.id`), rows are objects, so only one value per name survives.
-  Give columns distinct aliases.
-- `detectExportIntent(text)` classifies chat messages such as `csv` or
-  `export all gold customers as csv`.
+Exports revalidate SQL, stream UTF-8 CSV with a BOM and CRLF rows, guard spreadsheet formulas, write a JSON sidecar after the CSV is complete, and enforce row, byte, time, owner, and retention limits. Owner IDs must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`.
+
+The web application must authenticate and authorize downloads. See `docs/EXPORT_CONTRACT.md` for file layout, headers, sidecars, retention, and path-validation rules.
 
 ## Security
 
-- **AST Validation**: Powered by `node-sql-parser`. Strictly enforces single `SELECT` statements (CTEs allowed). Blocks data mutation (`INSERT`, `UPDATE`, `DELETE`, `DROP`, etc.), system catalog queries (`information_schema`, `mysql`, `sys`), locking clauses (`FOR UPDATE`), INTO clauses, user/system variables, comment injection (`/*!`), and dangerous functions (`SLEEP`, `BENCHMARK`, `LOAD_FILE`).
-- **Read-Only Session**: Enforces `SET SESSION TRANSACTION READ ONLY` and execution timeouts (`MAX_EXECUTION_TIME` / `max_statement_time`).
-- **SELECT-Only DB User**: Still required as a database-level safety net.
-- **Data sent to the LLM**:
-  - Technical schema definitions, table/column comments, and column data types.
-  - Up to N sample values per non-PII column for context.
-  - PII columns matching `/(pass(word)?|passwd|secret|token|api[_-]?key|ssn|card[_-]?(no|number)|cvv|iban)/i` or listed in `schema.excludeColumns` are automatically excluded and never sampled or sent to Google.
+- A single AST-validated `SELECT` statement only
+- CTEs allowed when read-only
+- Mutations, catalog access, locking, `INTO`, variables, comments, and dangerous functions blocked
+- `SET SESSION TRANSACTION READ ONLY` before execution
+- Query timeouts and configurable row caps
+- A dedicated MySQL user with `SELECT` privileges only
+- PII names excluded from enrichment and sampling
+- SQL re-validation immediately before export
+- Owner-scoped bot memories and exports
 
----
+Logs must not contain message content, secrets, or PII.
+
+## WhatsApp bot
+
+The bot is under `bot/` and is a Fastify HTTP service for a WhatsApp gateway.
+
+```bash
+cd bot
+cp .env.example .env
+npm install
+npm run build
+npm run dev
+```
+
+`npm run dev` watches `src/` and requires `bot/.env`. `npm start` runs the compiled server. `npm run build` in `bot/` also builds the root library first.
+
+Configure gateway connection fields, `WEBHOOK_PATH_TOKEN`, `WEBHOOK_HMAC_SECRET`, `ALLOWED_SENDERS`, MySQL credentials, Gemini credentials, and optional export settings. See `bot/README.md` for gateway capture mode, webhook registration, reverse proxy, and operations guidance.
+
+### Bot commands
+
+- `/help` — show help
+- `/tables` — list enriched tables
+- `/sql` — show the last generated SQL
+- `/csv` — export the last query
+- `/kb <query>` — search uploaded knowledge-base documents
+- `/memories <query>` — search stored facts, preferences, and history
+- `/memory` — show stored memory summary
+- `/forget` — delete all memory for the current owner
+- `/reset` — clear conversation history
+- `/refresh [all]` — refresh schema enrichment
+
+Natural-language exports such as `export all gold customers as csv` are detected automatically.
+
+### Memory
+
+Memory is disabled by default:
+
+```dotenv
+MEMORY_ENABLED=1
+MEMORY_DATABASE_URL=postgres://user:password@127.0.0.1:5432/nlsqlmemory
+MEMORY_RETENTION_DAYS=90
+```
+
+Postgres memory stores owner-scoped identities, facts, preferences, and episodes. Memory data is only used as relevant user context and never changes SQL safety rules, schemas, or read-only restrictions.
+
+### Hybrid catalog retrieval
+
+For large databases, configure PostgreSQL BM25 and pgvector retrieval:
+
+```dotenv
+CATALOG_ENABLED=1
+CATALOG_DATABASE_URL=postgres://user:password@127.0.0.1:5432/nlsqlcatalog
+EMBEDDING_MODEL=gemini-embedding-001
+EMBEDDING_DIM=768
+CATALOG_SYNC_INTERVAL_MINUTES=60
+```
+
+Verified dependencies include PostgreSQL `pgvector 0.8.1` and `pg_search 0.24.1`. Catalog retrieval does not relax SQL protections; failures fall back to built-in lexical retrieval.
+
+```bash
+cd bot
+npm run catalog:sync
+npm run catalog:rebuild
+npm run catalog:eval
+npm run catalog:seed-golden
+```
+
+## NLSQL Control web app
+
+The Next.js app under `web/` provides:
+
+- company and user management
+- database connection configuration
+- allowlisted WhatsApp numbers
+- data dictionary operations
+- document upload and knowledge-base indexing
+- stored memory inspection
+- generated report listing and downloads
+- audit and admin views
+
+### Run locally
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+The development server runs on `http://localhost:3000`. Production starts on port 4000:
+
+```bash
+npm run build
+npm start
+```
+
+Configure Postgres, session secrets, encryption, public signup, document storage, exports, Gemini, and gateway integration through environment variables. Apply migrations under `web/migrations/` in numeric order before starting the control plane.
+
+## Development
+
+### Library
+
+```bash
+npm run build
+npm run lint
+npm test
+npx jest tests/unit/SQLValidator.test.ts
+```
+
+### Bot
+
+```bash
+cd bot
+npm run build
+npm run lint
+npm test
+npm run dev
+```
+
+### Web
+
+```bash
+cd web
+npm run lint
+npm run build
+```
+
+Library tests are in `tests/unit/`; bot tests are in `bot/tests/` and mock databases and LLM calls. New public library exports must be added to `src/index.ts`.
 
 ## License
 
