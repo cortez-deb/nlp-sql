@@ -22,7 +22,7 @@ import {
   formatMemoryReply,
 } from './searchMemories';
 
-export { searchKnowledgeBase, formatKbReply, resolveCompanyId } from './knowledgeBase';
+export { searchKnowledgeBase, formatKbReply, resolveCompanyId, resolveAllowedSender } from './knowledgeBase';
 export { searchMemories, formatMemoryReply } from './searchMemories';
 
 export type ToolName = 'search_knowledgebase' | 'search_memories';

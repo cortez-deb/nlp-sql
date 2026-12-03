@@ -196,21 +196,42 @@ async function getEmbedding(apiKey: string, text: string): Promise<number[] | nu
 
 // ─── Company lookup ───────────────────────────────────────────────────────────
 
-/**
- * Resolves a WhatsApp chatId → company_id via cp_allowed_numbers.
- * The chatId stored in cp_allowed_numbers is the phone_id (e.g. "254712345678")
- * or with @c.us suffix. We try both.
- */
-export async function resolveCompanyId(pool: Pool, chatId: string): Promise<string | null> {
-  // Strip @c.us / @lid suffix for lookup, and also match local 0-prefixed format (e.g. 2547... -> 07...)
-  const bare = chatId.replace(/@c\.us$|@lid$/, '');
-  const candidates = [bare, `${bare}@c.us`];
-  if (bare.startsWith('254') && bare.length === 12) {
-    candidates.push(`0${bare.slice(3)}`);
-  }
+export interface AllowedSenderMatch {
+  companyId: string;
+  ownerId: string;
+}
 
-  const res = await pool.query<{ company_id: string }>(
-    `SELECT n.company_id
+function buildPhoneCandidates(rawIds: Array<string | undefined>): string[] {
+  const candidates = new Set<string>();
+  for (const raw of rawIds) {
+    if (!raw) continue;
+    const bare = raw.replace(/@c\.us$|@lid$/, '').trim();
+    if (!bare) continue;
+    candidates.add(raw.trim());
+    candidates.add(bare);
+    candidates.add(`${bare}@c.us`);
+    if (bare.startsWith('254') && bare.length === 12) {
+      candidates.add(`0${bare.slice(3)}`);
+    }
+  }
+  return [...candidates];
+}
+
+/**
+ * Resolves a WhatsApp sender (chatId / senderId / senderPhone) against
+ * cp_allowed_numbers joined with active cp_companies.
+ */
+export async function resolveAllowedSender(
+  pool: Pool,
+  chatId: string,
+  senderId?: string,
+  senderPhone?: string,
+): Promise<AllowedSenderMatch | null> {
+  const candidates = buildPhoneCandidates([chatId, senderId, senderPhone]);
+  if (candidates.length === 0) return null;
+
+  const res = await pool.query<{ company_id: string; owner_id: string }>(
+    `SELECT n.company_id, n.owner_id
        FROM cp_allowed_numbers n
        JOIN cp_companies c ON c.id = n.company_id
       WHERE n.phone_id = ANY($1::text[])
@@ -220,7 +241,19 @@ export async function resolveCompanyId(pool: Pool, chatId: string): Promise<stri
       LIMIT 1`,
     [candidates],
   );
-  return res.rows[0]?.company_id ?? null;
+  const row = res.rows[0];
+  if (!row) return null;
+  return { companyId: row.company_id, ownerId: row.owner_id };
+}
+
+/**
+ * Resolves a WhatsApp chatId → company_id via cp_allowed_numbers.
+ * The chatId stored in cp_allowed_numbers is the phone_id (e.g. "254712345678")
+ * or with @c.us suffix. We try both.
+ */
+export async function resolveCompanyId(pool: Pool, chatId: string): Promise<string | null> {
+  const match = await resolveAllowedSender(pool, chatId);
+  return match?.companyId ?? null;
 }
 
 // ─── Chunk fetch ──────────────────────────────────────────────────────────────

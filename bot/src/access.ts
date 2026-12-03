@@ -69,7 +69,7 @@ export function maskSenderId(id: string): string {
 }
 
 export type AccessDecision =
-  | { allowed: true; ownerId: string }
+  | { allowed: true; ownerId: string; companyId?: string }
   | {
       allowed: false;
       reason:
@@ -82,6 +82,10 @@ export type AccessDecision =
         | 'unknown_sender';
       reply?: string;
     };
+
+export type DbSenderResolver = (
+  msg: InboundMessage
+) => Promise<{ ownerId: string; companyId?: string } | null>;
 
 export class AccessController {
   private allowedSenders: Map<string, string>;
@@ -98,7 +102,7 @@ export class AccessController {
     this.dedupeLru = dedupeLru ?? new SimpleLru<string, boolean>(500);
   }
 
-  check(msg: InboundMessage, now = Date.now()): AccessDecision {
+  private checkPreconditions(msg: InboundMessage, now: number): AccessDecision | null {
     if (msg.isGroup) {
       return { allowed: false, reason: 'group' };
     }
@@ -135,6 +139,19 @@ export class AccessController {
       };
     }
 
+    return null;
+  }
+
+  private accept(msg: InboundMessage, ownerId: string, companyId?: string): AccessDecision {
+    this.processedKeys.set(msg.dedupeKey, true);
+    this.dedupeLru.set(msg.dedupeKey, true);
+    return companyId ? { allowed: true, ownerId, companyId } : { allowed: true, ownerId };
+  }
+
+  check(msg: InboundMessage, now = Date.now()): AccessDecision {
+    const blocked = this.checkPreconditions(msg, now);
+    if (blocked) return blocked;
+
     // Allowlist check
     let matchedOwnerId: string | undefined;
 
@@ -150,11 +167,23 @@ export class AccessController {
       return { allowed: false, reason: 'unknown_sender' };
     }
 
-    // Record dedupe key upon acceptance
-    this.processedKeys.set(msg.dedupeKey, true);
-    this.dedupeLru.set(msg.dedupeKey, true);
+    return this.accept(msg, matchedOwnerId);
+  }
 
-    return { allowed: true, ownerId: matchedOwnerId };
+  async checkDb(
+    msg: InboundMessage,
+    resolveSender: DbSenderResolver,
+    now = Date.now()
+  ): Promise<AccessDecision> {
+    const blocked = this.checkPreconditions(msg, now);
+    if (blocked) return blocked;
+
+    const match = await resolveSender(msg);
+    if (!match) {
+      return { allowed: false, reason: 'unknown_sender' };
+    }
+
+    return this.accept(msg, match.ownerId, match.companyId);
   }
 
   isWarned(senderId: string): boolean {

@@ -17,7 +17,7 @@ import { MemoryStore } from './memory';
 import { MemoryService, formatHistoryReply } from './memoryService';
 import { detectHistoryRequest, type HistoryRequest } from './history';
 import type { CatalogLog } from './catalog/queryLog';
-import { resolveCompanyId, runTool } from './tools/index';
+import { resolveAllowedSender, resolveCompanyId, runTool } from './tools/index';
 import type { AssistantAgent } from './assistant';
 import type { ExportQueue } from './exportQueue';
 
@@ -97,7 +97,25 @@ export class MessageRouter {
 
   async handleInbound(msg: InboundMessage): Promise<void> {
     const now = this.getNow();
-    const decision = this.accessController.check(msg, now);
+    let decision;
+    if (this.controlPool) {
+      const pool = this.controlPool;
+      try {
+        decision = await this.accessController.checkDb(
+          msg,
+          (m) => resolveAllowedSender(pool, m.chatId, m.senderId, m.senderPhone),
+          now
+        );
+      } catch (err) {
+        this.logger?.warn(
+          { error: err instanceof Error ? err.message : String(err), chatId: maskSenderId(msg.chatId) },
+          'Failed to check sender against control plane DB'
+        );
+        return;
+      }
+    } else {
+      decision = this.accessController.check(msg, now);
+    }
 
     if (!decision.allowed) {
       if (decision.reason === 'unknown_sender') {
@@ -133,9 +151,10 @@ export class MessageRouter {
       return;
     }
 
-    const companyId = this.controlPool
-      ? await resolveCompanyId(this.controlPool, msg.chatId).catch(() => null)
-      : null;
+    const companyId = decision.companyId
+      ?? (this.controlPool
+        ? await resolveCompanyId(this.controlPool, msg.chatId).catch(() => null)
+        : null);
     const ownerId = companyId ? `${companyId}_${decision.ownerId}` : decision.ownerId;
     const state = this.stateStore.get(msg.chatId);
 

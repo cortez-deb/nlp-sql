@@ -70,9 +70,7 @@ const rawConfigSchema = z
       .min(1, 'OPENWA_API_KEY is required'),
     OPENWA_API_KEY_HEADER: z.string().optional(),
     OPENWA_SEND_TEXT_PATH: z.string().optional(),
-    ALLOWED_SENDERS: z
-      .string({ required_error: 'ALLOWED_SENDERS is required' })
-      .min(1, 'ALLOWED_SENDERS is required'),
+    ALLOWED_SENDERS: z.string().optional().default(''),
     DB_HOST: z.string({ required_error: 'DB_HOST is required' }).min(1),
     DB_PORT: numberFromString(3306),
     DB_USER: z.string({ required_error: 'DB_USER is required' }).min(1),

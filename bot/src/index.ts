@@ -167,8 +167,9 @@ async function bootstrap() {
   const exportQueue = exportService
     ? new ExportQueue(exportService, gateway, exportConfig, logger)
     : null;
+  // Sender allowlist is resolved exclusively from the control-plane DB (cp_allowed_numbers).
   const accessController = new AccessController(
-    config.ALLOWED_SENDERS,
+    '',
     config.MAX_MESSAGE_AGE_SEC
   );
   const stateStore = new ChatStateStore();
