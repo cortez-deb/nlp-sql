@@ -96,6 +96,7 @@ export class MessageRouter {
   }
 
   async handleInbound(msg: InboundMessage): Promise<void> {
+    console.log(msg)
     const now = this.getNow();
     let decision;
     if (this.controlPool) {
@@ -103,7 +104,23 @@ export class MessageRouter {
       try {
         decision = await this.accessController.checkDb(
           msg,
-          (m) => resolveAllowedSender(pool, m.chatId, m.senderId, m.senderPhone),
+          async (m) => {
+            let resolvedPhone = m.senderPhone;
+            if (!resolvedPhone && this.gateway.resolveContactPhone) {
+              const lidId = m.senderId.endsWith('@lid')
+                ? m.senderId
+                : m.chatId.endsWith('@lid')
+                  ? m.chatId
+                  : null;
+              if (lidId) {
+                resolvedPhone = await this.gateway.resolveContactPhone(lidId);
+                if (resolvedPhone) {
+                  m.senderPhone = resolvedPhone;
+                }
+              }
+            }
+            return resolveAllowedSender(pool, m.chatId, m.senderId, resolvedPhone);
+          },
           now
         );
       } catch (err) {
@@ -176,7 +193,7 @@ export class MessageRouter {
       } catch {
         // Prev task failure should not break queue
       }
-      await this.processMessage(msg, ownerId, state);
+      await this.processMessage(msg, ownerId, state, companyId);
     })();
 
     await state.queue;
@@ -185,7 +202,8 @@ export class MessageRouter {
   private async processMessage(
     msg: InboundMessage,
     ownerId: string,
-    state: ChatState
+    state: ChatState,
+    companyId?: string | null,
   ): Promise<void> {
     const release = await this.semaphore.acquire();
     try {
@@ -247,6 +265,7 @@ export class MessageRouter {
             text,
             chatId: msg.chatId,
             ownerId,
+            companyId,
             state,
           });
           await this.gateway.sendText(msg.chatId, reply);

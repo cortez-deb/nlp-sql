@@ -142,4 +142,38 @@ describe('Access Control', () => {
       expect((res as any).reply).toBe('That message is too long. Please shorten it.');
     });
   });
+
+  describe('AccessController.checkDb', () => {
+    const baseMsg: InboundMessage = {
+      id: 'msg_db_1',
+      dedupeKey: 'db_key_1',
+      chatId: '254799887766@c.us',
+      senderId: '254799887766@c.us',
+      text: 'Hello DB',
+      isGroup: false,
+      fromMe: false,
+      type: 'text',
+      timestampMs: 1000000,
+    };
+
+    it('allows sender resolved from DB even when static allowlist is empty', async () => {
+      const controller = new AccessController('', 120);
+      const res = await controller.checkDb(
+        baseMsg,
+        async () => ({ ownerId: 'alice', companyId: 'comp-1' }),
+        1005000
+      );
+      expect(res).toEqual({ allowed: true, ownerId: 'alice', companyId: 'comp-1' });
+    });
+
+    it('rejects sender when DB resolver returns null', async () => {
+      const controller = new AccessController('alice:254799887766@c.us', 120);
+      const res = await controller.checkDb(
+        { ...baseMsg, dedupeKey: 'db_key_2' },
+        async () => null,
+        1005000
+      );
+      expect(res).toEqual({ allowed: false, reason: 'unknown_sender' });
+    });
+  });
 });

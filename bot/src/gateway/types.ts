@@ -23,6 +23,7 @@ export interface GatewayAdapter {
   ): ParseResult; // verifies + parses; never throws
   sendText(chatId: string, text: string): Promise<void>; // chunks > 3800 chars
   sendTyping?(chatId: string, state: 'typing' | 'paused'): Promise<void>;
+  resolveContactPhone?(contactId: string): Promise<string | undefined>;
 }
 
 export class GatewayError extends Error {

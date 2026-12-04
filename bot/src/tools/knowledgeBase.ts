@@ -305,9 +305,10 @@ export async function searchKnowledgeBase(
   query: string,
   geminiApiKey: string,
   topN = 5,
+  companyIdOverride?: string | null,
 ): Promise<KbSearchResult> {
   try {
-    const companyId = await resolveCompanyId(pool, chatId);
+    const companyId = companyIdOverride ?? (await resolveCompanyId(pool, chatId));
     if (!companyId) {
       return { hits: [], companyId: null, error: 'No company found for this chat.' };
     }

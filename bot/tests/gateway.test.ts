@@ -256,4 +256,38 @@ describe('Gateway Adapters', () => {
       });
     });
   });
+
+  describe('OpenWAGatewayAdapter.resolveContactPhone', () => {
+    const originalFetch = global.fetch;
+
+    afterEach(() => {
+      global.fetch = originalFetch;
+    });
+
+    it('resolves @lid contact to phone digits and caches the result', async () => {
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          id: '254743457481@c.us',
+          pushName: 'Lutali',
+          number: '',
+        }),
+      });
+      global.fetch = fetchMock as any;
+
+      const adapter = new OpenWAGatewayAdapter({
+        OPENWA_BASE_URL: 'https://api.example.com',
+        OPENWA_API_KEY: 'test-key',
+        OPENWA_SESSION_ID: 'sess-1',
+        apiKeyHeader: 'x-api-key',
+      } as any);
+
+      const first = await adapter.resolveContactPhone('239483450609875@lid');
+      const second = await adapter.resolveContactPhone('239483450609875@lid');
+
+      expect(first).toBe('254743457481');
+      expect(second).toBe('254743457481');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
 });

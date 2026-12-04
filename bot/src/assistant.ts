@@ -41,6 +41,7 @@ export interface AssistantInput {
   text: string;
   chatId: string;
   ownerId: string;
+  companyId?: string | null;
   state: ChatState;
 }
 
@@ -164,7 +165,7 @@ export class AssistantAgent {
   }
 
   async respond(input: AssistantInput): Promise<string> {
-    const { text, chatId, ownerId, state } = input;
+    const { text, chatId, ownerId, companyId, state } = input;
 
     const [memoryCtx, userContext] = await Promise.all([
       this.deps.config.MEMORY_ENABLED
@@ -218,6 +219,7 @@ export class AssistantAgent {
           const result = await this.executeTool(name, args, {
             chatId,
             ownerId,
+            companyId,
             state,
             userContext,
           });
@@ -276,7 +278,7 @@ export class AssistantAgent {
   private async executeTool(
     name: string,
     args: Record<string, unknown>,
-    ctx: { chatId: string; ownerId: string; state: ChatState; userContext: string },
+    ctx: { chatId: string; ownerId: string; companyId?: string | null; state: ChatState; userContext: string },
   ): Promise<Record<string, unknown>> {
     try {
       switch (name) {
@@ -292,6 +294,7 @@ export class AssistantAgent {
             query,
             this.deps.config.GEMINI_API_KEY,
             6,
+            ctx.companyId,
           );
           if (res.error && res.hits.length === 0) {
             return { hits: [], note: res.error };
@@ -348,9 +351,8 @@ export class AssistantAgent {
 
           let documents: Array<{ name: string; status: string; detail: string | null }> = [];
           if (this.deps.controlPool) {
-            const companyId = await resolveCompanyId(this.deps.controlPool, ctx.chatId).catch(
-              () => null,
-            );
+            const companyId = ctx.companyId
+              ?? (await resolveCompanyId(this.deps.controlPool, ctx.chatId).catch(() => null));
             if (companyId) {
               const docRes = await this.deps.controlPool
                 .query<{ name: string; status: string; status_detail: string | null }>(

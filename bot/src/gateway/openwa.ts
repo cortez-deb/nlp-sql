@@ -59,6 +59,7 @@ function getHeader(
 }
 
 export class OpenWAGatewayAdapter implements GatewayAdapter {
+  private lidPhoneCache = new Map<string, string>();
   constructor(private readonly config: BotConfig) {}
 
   parse(
@@ -310,6 +311,40 @@ export class OpenWAGatewayAdapter implements GatewayAdapter {
       });
     } catch {
       // Swallow all errors
+    }
+  }
+
+  async resolveContactPhone(contactId: string): Promise<string | undefined> {
+    const cached = this.lidPhoneCache.get(contactId);
+    if (cached) return cached;
+
+    try {
+      const sessionId = this.config.OPENWA_SESSION_ID ?? '';
+      if (!sessionId) return undefined;
+
+      const url = `${this.config.OPENWA_BASE_URL}/api/sessions/${encodeURIComponent(sessionId)}/contacts/${encodeURIComponent(contactId)}`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: {
+          [this.config.apiKeyHeader]: this.config.OPENWA_API_KEY,
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return undefined;
+
+      const data = (await res.json()) as { id?: string; number?: string };
+      const raw = (data.number && data.number.trim()) || (data.id && data.id.trim()) || '';
+      const digits = raw.replace(/\D/g, '');
+      if (!digits) return undefined;
+
+      if (this.lidPhoneCache.size >= 500) {
+        const first = this.lidPhoneCache.keys().next().value;
+        if (first !== undefined) this.lidPhoneCache.delete(first);
+      }
+      this.lidPhoneCache.set(contactId, digits);
+      return digits;
+    } catch {
+      return undefined;
     }
   }
 }
